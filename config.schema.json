@@ -1,0 +1,256 @@
+{
+  "schema": {
+    "type": "object",
+    "properties": {
+      "hubs": {
+        "title": "Kasa/Tapo Hubs",
+        "type": "object",
+        "properties": {
+          "email": {
+            "title": "Account email",
+            "type": "string",
+            "required": true,
+            "description": "TP-Link account email; also used for camera discovery."
+          },
+          "password": {
+            "title": "Account password",
+            "type": "string",
+            "format": "password",
+            "required": true,
+            "description": "TP-Link account password."
+          },
+          "devices": {
+            "title": "Hub IP addresses",
+            "type": "array",
+            "description": "LAN addresses of your hubs — leave empty to auto-detect, or use Scan.",
+            "discover": {
+              "action": "discoverHubs",
+              "params": {},
+              "valueKey": "ip",
+              "labelKey": "name"
+            },
+            "items": {
+              "title": "Hub IP",
+              "type": "string"
+            }
+          },
+          "ignoreSensors": {
+            "title": "Hide temperature/humidity sensors",
+            "type": "boolean",
+            "default": false,
+            "advanced": true
+          },
+          "pollInterval": {
+            "title": "Hub poll interval (seconds)",
+            "type": "integer",
+            "default": 60,
+            "minimum": 5,
+            "maximum": 3600,
+            "advanced": true
+          }
+        }
+      },
+      "cloud": {
+        "title": "Camera Discovery",
+        "type": "object",
+        "properties": {
+          "discoverCameras": {
+            "title": "Auto-discover cameras",
+            "type": "boolean",
+            "default": true,
+            "description": "List the account's cameras and match them to LAN devices."
+          },
+          "localOnly": {
+            "title": "Only list cameras on this LAN",
+            "type": "boolean",
+            "default": true,
+            "description": "List only account cameras on this network. A camera the LAN sweep misses stays listed while its last known address is on this network (asleep or offline here); cameras last seen on another network are skipped."
+          },
+          "discoveryTimeout": {
+            "title": "LAN probe timeout (ms)",
+            "type": "integer",
+            "default": 4000,
+            "minimum": 1000,
+            "maximum": 15000,
+            "advanced": true
+          },
+          "subnet": {
+            "title": "LAN subnet (CIDR)",
+            "type": "string",
+            "pattern": "^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}/\\d{1,2}$",
+            "advanced": true,
+            "description": "Auto-detected; set only if discovery fails or you run in Docker."
+          },
+          "discoveryInterval": {
+            "title": "Re-discovery interval (ms)",
+            "type": "integer",
+            "default": 900000,
+            "minimum": 30000,
+            "maximum": 3600000,
+            "advanced": true,
+            "description": "How often to re-scan for cameras; 0 disables it."
+          }
+        }
+      },
+      "batteryWakeInterval": {
+        "title": "Battery camera check interval",
+        "type": "integer",
+        "default": 60000,
+        "minimum": 10000,
+        "maximum": 600000,
+        "description": "How often (in milliseconds) a sleeping battery camera is checked for activity. Lower = faster alerts but more battery drain. Default 60000 = every minute.",
+        "advanced": true
+      },
+      "notifications": {
+        "title": "Notifications",
+        "type": "object",
+        "description": "How often the hub is allowed to push a camera alert.",
+        "properties": {
+          "batteryMotionCooldownMs": {
+            "title": "Repeat-alert cooldown",
+            "type": "integer",
+            "default": 300000,
+            "minimum": 0,
+            "maximum": 3600000,
+            "description": "How long after a motion alert before another one can be pushed (milliseconds). Default 300000 = 5 minutes. Motion is still recorded in the app during this time.",
+            "advanced": true
+          }
+        }
+      },
+      "cameras": {
+        "title": "Manual Cameras",
+        "type": "array",
+        "advanced": true,
+        "description": "Optional — only for cameras you add by hand or stream over RTSP.",
+        "items": {
+          "type": "object",
+          "properties": {
+            "name": {
+              "title": "Name",
+              "type": "string",
+              "required": true
+            },
+            "ipAddress": {
+              "title": "IP address",
+              "type": "string",
+              "required": true
+            },
+            "username": {
+              "title": "Username",
+              "type": "string",
+              "default": "admin",
+              "description": "Usually admin."
+            },
+            "password": {
+              "title": "Password",
+              "type": "string",
+              "format": "password",
+              "required": true
+            },
+            "streamUser": {
+              "title": "RTSP username",
+              "type": "string",
+              "advanced": true
+            },
+            "streamPassword": {
+              "title": "RTSP password",
+              "type": "string",
+              "format": "password",
+              "advanced": true
+            },
+            "streamMode": {
+              "title": "Stream mode",
+              "type": "string",
+              "enum": ["auto", "rtsp", "p2p"],
+              "default": "auto",
+              "advanced": true,
+              "description": "Battery and doorbell cameras always use p2p."
+            },
+            "streamQuality": {
+              "title": "P2P quality",
+              "type": "string",
+              "enum": ["HD", "VGA"],
+              "default": "HD",
+              "advanced": true
+            },
+            "deviceId": {
+              "title": "Device ID",
+              "type": "string",
+              "advanced": true,
+              "description": "Usually set automatically by discovery."
+            },
+            "batteryPowered": {
+              "title": "Battery-powered",
+              "type": "boolean",
+              "default": false,
+              "advanced": true,
+              "description": "C420, C425, D230 and similar."
+            },
+            "disableBatteryReporting": {
+              "title": "Hide battery level",
+              "type": "boolean",
+              "default": false,
+              "advanced": true
+            },
+            "pullInterval": {
+              "title": "Poll interval (ms)",
+              "type": "integer",
+              "default": 60000,
+              "advanced": true
+            },
+            "batteryWakeInterval": {
+              "title": "Battery wake probe interval (ms)",
+              "type": "integer",
+              "default": 0,
+              "advanced": true,
+              "description": "Overrides the global battery wake probe interval for this camera. 0 = use the global value."
+            },
+            "snapshotOnMotion": {
+              "title": "Snapshot on motion",
+              "type": "boolean",
+              "default": true,
+              "advanced": true,
+              "description": "Recommended for battery cameras."
+            },
+            "snapshotCooldown": {
+              "title": "Snapshot cooldown (ms)",
+              "type": "integer",
+              "default": 5000,
+              "advanced": true
+            },
+            "disablePrivacyToggle": {
+              "title": "Hide privacy toggle",
+              "type": "boolean",
+              "default": false,
+              "advanced": true
+            },
+            "disableAlarmToggle": {
+              "title": "Hide alarm toggle",
+              "type": "boolean",
+              "default": false,
+              "advanced": true
+            },
+            "disableNotificationsToggle": {
+              "title": "Hide notifications toggle",
+              "type": "boolean",
+              "default": false,
+              "advanced": true
+            },
+            "disableMotionDetectionToggle": {
+              "title": "Hide motion toggle",
+              "type": "boolean",
+              "default": false,
+              "advanced": true
+            },
+            "disableLEDToggle": {
+              "title": "Hide LED toggle",
+              "type": "boolean",
+              "default": false,
+              "advanced": true
+            }
+          }
+        }
+      }
+    }
+  }
+}

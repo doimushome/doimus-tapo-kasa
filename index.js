@@ -1,0 +1,2302 @@
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { TapoConnect } = require("./TapoConnect");
+const { TapoCameraClient } = require("./TapoCamera");
+const { TapoCloudClient } = require("./TapoCloudClient");
+const { TapoStreamClient } = require("./TapoStreamClient");
+const {
+  discoverDevices,
+  detectSubnet,
+  ipInSubnet,
+} = require("./TapoDiscovery");
+
+// Camera configs resolved from the LAN are cached across restarts.
+//
+// The Tapo cloud API does not report a camera's LAN address (the record has
+// model, mac and alias but no ip), so the address can only be learned from a
+// sweep. A camera that is asleep, battery-powered or on another VLAN when the
+// plugin starts would then be dropped from the hub entirely and vanish from the
+// app, even though it is still in the account. Remembering the last address we
+// saw keeps it registered.
+const CAMERA_CACHE_FILE = path.join(
+  process.env.DOIMUS_DATA || path.join(os.homedir(), ".doimus"),
+  "doimus-tapo-kasa-cameras.json",
+);
+
+function loadCameraCache() {
+  try {
+    return JSON.parse(fs.readFileSync(CAMERA_CACHE_FILE, "utf8")) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function saveCameraCache(cache) {
+  try {
+    fs.mkdirSync(path.dirname(CAMERA_CACHE_FILE), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(CAMERA_CACHE_FILE, JSON.stringify(cache, null, 2), { mode: 0o600 });
+  } catch (_) {
+    // Best effort — a lost cache only costs us the offline camera.
+  }
+}
+
+// The shape of a camera config, wherever it comes from (the cloud account
+// list, the address cache or the app's own config).
+function cameraConfig({
+  name,
+  ipAddress,
+  deviceId,
+  mac,
+  password,
+  batteryPowered,
+  deviceModel,
+}) {
+  return {
+    name,
+    ipAddress,
+    deviceId,
+    mac,
+    username: "admin",
+    password,
+    batteryPowered: batteryPowered ?? isBatteryCameraModel(deviceModel),
+    streamMode: "p2p",
+    fromCloud: true,
+    deviceModel: deviceModel || "",
+  };
+}
+
+// Rebuild camera configs from the cached addresses. Used when the cloud device
+// list can't be fetched: the account is the authority on which cameras exist,
+// so a cloud outage must not be read as "these cameras are gone".
+function cachedCameraConfigs(cfg) {
+  const password = cfg.hubs?.password;
+  if (!password) return [];
+  const out = [];
+  for (const [mac, entry] of Object.entries(loadCameraCache())) {
+    if (!entry?.ipAddress) continue;
+    out.push(
+      cameraConfig({
+        name: entry.name || entry.deviceModel || mac,
+        ipAddress: entry.ipAddress,
+        deviceId: entry.deviceId,
+        mac: entry.mac || mac,
+        password,
+        batteryPowered: entry.batteryPowered,
+        deviceModel: entry.deviceModel,
+      }),
+    );
+  }
+  return out;
+}
+
+// Every hub device type, described once: what the app registers, how the
+// initial state is built and what a poll updates. `stateFor` may be async
+// (the contact sensor reads its trigger log when it registers).
+const HUB_DEVICE_TYPES = {
+  temperature_humidity_sensor: {
+    type: "sensor",
+    capabilities: ["temperature", "humidity", "battery_low"],
+    stateFor: (device) => ({
+      state: {
+        temperature: device.currentTemp ?? 0,
+        humidity: device.currentHumidity ?? 0,
+        battery_low: device.atLowBattery ?? false,
+      },
+    }),
+    updatesFor: (device) => ({
+      temperature: device.currentTemp,
+      humidity: device.currentHumidity,
+      battery_low: device.atLowBattery ?? false,
+    }),
+  },
+  temperature_sensor: {
+    type: "sensor",
+    capabilities: ["temperature", "battery_low"],
+    stateFor: (device) => ({
+      state: {
+        temperature: device.currentTemp ?? 0,
+        battery_low: device.atLowBattery ?? false,
+      },
+    }),
+    updatesFor: (device) => ({
+      temperature: device.currentTemp,
+      battery_low: device.atLowBattery ?? false,
+    }),
+  },
+  humidity_sensor: {
+    type: "sensor",
+    capabilities: ["humidity", "battery_low"],
+    stateFor: (device) => ({
+      state: {
+        humidity: device.currentHumidity ?? 0,
+        battery_low: device.atLowBattery ?? false,
+      },
+    }),
+    updatesFor: (device) => ({
+      humidity: device.currentHumidity,
+      battery_low: device.atLowBattery ?? false,
+    }),
+  },
+  thermostat: {
+    type: "thermostat",
+    capabilities: [
+      "temperature",
+      "target_temp",
+      "heating_state",
+      "min_target_temp",
+      "max_target_temp",
+    ],
+    metadata: {
+      ui: {
+        sections: [
+          {
+            title: "Thermostat",
+            rows: [
+              {
+                type: "stepper",
+                key: "target_temp",
+                label: "Target temperature",
+                min_key: "min_target_temp",
+                max_key: "max_target_temp",
+                step: 1,
+                unit: "celsius",
+              },
+              {
+                type: "value",
+                key: "temperature",
+                label: "Current temperature",
+                unit: "celsius",
+              },
+              {
+                type: "segment",
+                key: "heating_state",
+                label: "Mode",
+                options: [
+                  { value: 1, label: "On" },
+                  { value: 0, label: "Frost" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    },
+    stateFor: (device) => ({
+      state: {
+        temperature: device.currentTemp ?? 0,
+        target_temp: device.targetTemp ?? 0,
+        heating_state: device.frostProtectionOn ? 0 : 1,
+        min_target_temp: device.minControlTemp ?? 5,
+        max_target_temp: device.maxControlTemp ?? 30,
+      },
+    }),
+    updatesFor: (device) => ({
+      temperature: device.currentTemp,
+      target_temp: device.targetTemp,
+      heating_state: device.frostProtectionOn ? 0 : 1,
+    }),
+  },
+  contact_sensor: {
+    type: "sensor",
+    capabilities: ["contact", "battery_low"],
+    stateFor: async (device) => {
+      const contactLogs = await readTriggerLogs(device, device.tapoConnect);
+      return {
+        state: {
+          contact: await resolveContactState(device, contactLogs),
+          battery_low: device.atLowBattery ?? false,
+        },
+        triggerLogId: contactLogs?.length ? Number(contactLogs[0].id) || 0 : 0,
+      };
+    },
+    // The contact sensor pushes its own updates — one per trigger event plus
+    // the current state — so it does not fit the plain delta shape.
+    update: (device, { did, state, api }) =>
+      updateContactSensorState(did, device, state, api),
+  },
+  leak_sensor: {
+    type: "sensor",
+    capabilities: ["leak", "battery_low"],
+    stateFor: (device) => ({
+      state: {
+        leak: device.leakDetected ?? false,
+        battery_low: device.atLowBattery ?? false,
+      },
+    }),
+    updatesFor: (device) => ({
+      leak: device.leakDetected ?? false,
+      battery_low: device.atLowBattery ?? false,
+    }),
+  },
+  motion_sensor: {
+    type: "sensor",
+    capabilities: ["motion", "battery_low"],
+    stateFor: (device) => ({
+      state: {
+        motion: device.motionDetected ?? false,
+        battery_low: device.atLowBattery ?? false,
+      },
+    }),
+    updatesFor: (device) => ({
+      motion: device.motionDetected ?? false,
+      battery_low: device.atLowBattery ?? false,
+    }),
+  },
+};
+
+// The five camera toggles, each derived from the same config flag and the
+// camera's reported status. `read` turns the reported value into the state
+// the hub publishes. A value the camera never reported is not published at
+// all: the hub keeps the last real value instead of a guessed false.
+const CAMERA_TOGGLES = [
+  {
+    flag: "disablePrivacyToggle",
+    cap: "privacy_mode",
+    key: "eyes",
+    label: "Privacy mode",
+    read: (value) => !value,
+  },
+  {
+    flag: "disableAlarmToggle",
+    cap: "alarm",
+    key: "alarm",
+    label: "Alarm",
+    read: (value) => value ?? false,
+  },
+  {
+    flag: "disableNotificationsToggle",
+    cap: "notifications",
+    key: "notifications",
+    label: "Notifications",
+    read: (value) => value ?? false,
+  },
+  {
+    flag: "disableMotionDetectionToggle",
+    cap: "motion_detection",
+    key: "motionDetection",
+    label: "Motion detection",
+    read: (value) => value ?? false,
+  },
+  {
+    flag: "disableLEDToggle",
+    cap: "led",
+    key: "led",
+    label: "Status LED",
+    read: (value) => value ?? false,
+  },
+];
+
+// The state a camera's toggles contribute to the hub.
+function cameraUpdates(config, status) {
+  const updates = {};
+  for (const toggle of CAMERA_TOGGLES) {
+    if (config[toggle.flag]) continue;
+    const value = status?.[toggle.key];
+    if (value === undefined || value === null) continue;
+    updates[toggle.cap] = toggle.read(value);
+  }
+  return updates;
+}
+
+let log = null;
+
+let hubDevices = new Map();
+let cameraDevices = new Map();
+let hubPollTimer = null;
+let cameraPollTimers = new Map();
+let cameraDiscoveryTimer = null;
+let savedApi = null;
+let actionDisposer = null;
+let commandDisposer = null;
+// Bumped by stop(). Recursive poll loops capture it when armed and stop
+// re-arming once it changes, so an in-flight poll can't resurrect a timer
+// that clearTimeout() already dropped (e.g. across setConfig()).
+let pollEpoch = 0;
+// Hub re-login cooldown: hub IP → timestamp of last re-login attempt (ms).
+// Prevents hammering an unreachable/rejecting hub on every poll.
+let hubReconnectCooldowns = new Map();
+const HUB_RECONNECT_COOLDOWN_MS = 60 * 1000;
+// Hubs whose last login/discovery failed, retried by the poll loop.
+//
+// The hubs accept one KLAP session at a time, so a start that overlaps another
+// login (a restart while the previous instance is still connecting) makes one
+// of them fail. Discovery used to run once at start with no retry, so that
+// single failure left every hub sensor unregistered — and the hub's own boot
+// sweep then deleted them from the registry — until the plugin was restarted
+// by hand. Every contact sensor went silent this way.
+let hubsNeedingDiscovery = new Set();
+let hubDiscoveryInFlight = false;
+// Live view: deviceId → ffmpeg child process
+let liveViewProcesses = new Map();
+// Snapshot cooldown: deviceId → last snapshot timestamp (ms)
+let snapshotCooldowns = new Map();
+// Doorbell auto-reset: deviceId → timeout handle
+let doorbellTimers = new Map();
+
+// Trigger logs arrive in the hub's control_child envelope.
+function extractTriggerLogs(response) {
+  const r = response?.responseData?.result?.responses?.[0]?.result;
+  return Array.isArray(r?.logs) ? r.logs : null;
+}
+
+// Maps a trigger-log event to a contact state. Returns undefined for events
+// that do not express a contact change.
+function eventToContactState(event) {
+  if (event === "open" || event === "1") return true;
+  if (event === "close" || event === "0") return false;
+  if (event === "keepOpen") return true; // emitted when the sensor stays open >1min
+  return undefined;
+}
+
+async function readTriggerLogs(device, tapoConnect) {
+  try {
+    const response = await tapoConnect.getChildTriggerLogs(device.uniqueId);
+    const logs = extractTriggerLogs(response);
+    if (!logs?.length) return null;
+    return logs;
+  } catch (e) {
+    log("debug", `Trigger log fetch failed for ${device.name}: ${e.message}`);
+    return null;
+  }
+}
+
+async function resolveContactState(device, logs) {
+  // The `open` field in get_child_device_list can lag for battery sensors;
+  // the last trigger event is the authoritative current state.
+  const current = eventToContactState(logs?.[0]?.event);
+  if (current !== undefined) return current;
+  return typeof device.contactOpen === "boolean" ? device.contactOpen : false;
+}
+
+// Replays newly seen open/close events as individual state updates so every
+// transition (even ones that revert between polls) lands in the timeline.
+async function updateContactSensorState(did, device, state, api) {
+  const battery = device.atLowBattery ?? false;
+  const logs = await readTriggerLogs(device, state.tapoConnect);
+
+  if (logs?.length) {
+    const lastId = state.triggerLogId || 0;
+    let newestId = lastId;
+    const fresh = [];
+    for (const entry of logs) {
+      const id = Number(entry?.id);
+      if (Number.isFinite(id) && id > lastId) {
+        fresh.push(entry);
+        if (id > newestId) newestId = id;
+      }
+    }
+    fresh.sort((a, b) => Number(a.id) - Number(b.id));
+
+    for (const entry of fresh) {
+      const next = eventToContactState(entry.event);
+      if (next !== undefined) {
+        api.updateDeviceState(did, { contact: next, battery_low: battery });
+      }
+    }
+    if (newestId > lastId) state.triggerLogId = newestId;
+
+    // The newest log event always reflects the current state; push it so the
+    // value stays accurate even when no new events arrived this poll.
+    const current = eventToContactState(logs[0].event);
+    if (current !== undefined) {
+      api.updateDeviceState(did, { contact: current, battery_low: battery });
+      return;
+    }
+  }
+
+  // No readable trigger logs — fall back to the (possibly lagging) open field.
+  api.updateDeviceState(did, {
+    contact: await resolveContactState(device, logs),
+    battery_low: battery,
+  });
+}
+
+async function discoverHubDevices(cfg, api, epoch) {
+  const hubsConfig = cfg.hubs;
+  if (
+    !hubsConfig?.email ||
+    !hubsConfig?.password ||
+    !hubsConfig?.devices?.length
+  ) {
+    log("debug", "No hub configuration provided, skipping hub discovery");
+    return;
+  }
+
+  const { email, password, devices, ignoreSensors } = hubsConfig;
+  const deviceMap = new Map();
+  const seen = new Set();
+
+  // A hub that already has a live session is left alone: logging in again
+  // would take the single KLAP session away from the client the poll loop is
+  // still reading through, and every sensor behind it would go quiet.
+  const connectedIps = new Set();
+  for (const [did, state] of hubDevices) {
+    const ip = state.tapoConnect?.deviceIp;
+    if (ip) {
+      connectedIps.add(ip);
+      seen.add(did);
+    }
+  }
+
+  for (const hubIp of devices) {
+    // Superseded by a restart: hand every hub back to the retry set, so the
+    // new instance's poll loop discovers them instead of inheriting silence.
+    if (epoch !== pollEpoch) {
+      for (const ip of devices) hubsNeedingDiscovery.add(ip);
+      return;
+    }
+    if (connectedIps.has(hubIp)) {
+      continue;
+    }
+    try {
+      log("info", `Connecting to hub at ${hubIp}...`);
+      const tapoConnect = new TapoConnect(
+        (level, msg) => log(level, msg),
+        email,
+        password,
+        hubIp,
+      );
+      await tapoConnect.login();
+
+      const page = await fetchChildDeviceMap(
+        tapoConnect,
+        (level, msg) => log(level, msg),
+      );
+      for (const [uniqueId, device] of page) {
+        deviceMap.set(uniqueId, device);
+      }
+      hubsNeedingDiscovery.delete(hubIp);
+    } catch (e) {
+      // Kept for the poll loop: a login that fails here must not be the last
+      // word, or every sensor behind that hub stays unregistered for good.
+      hubsNeedingDiscovery.add(hubIp);
+      log("error", `Failed to connect to hub ${hubIp}: ${e.message}`);
+    }
+  }
+
+  // A restart may have begun while this run was in flight; its stop() already
+  // dropped the devices and bumped the epoch, so registering now would resurrect
+  // a dead session's devices under the new instance.
+  if (epoch !== pollEpoch) {
+    for (const ip of devices) hubsNeedingDiscovery.add(ip);
+    return;
+  }
+
+  for (const [uniqueId, device] of deviceMap) {
+    if (ignoreSensors && device.deviceType === "temperature_humidity_sensor") {
+      continue;
+    }
+
+    const did = `hub-${uniqueId}`;
+    seen.add(did);
+
+    if (!hubDevices.has(did)) {
+      const spec = HUB_DEVICE_TYPES[device.deviceType];
+      if (!spec) continue;
+
+      const { state, triggerLogId = 0 } = await spec.stateFor(device);
+
+      api.registerDevice({
+        id: did,
+        name: device.name,
+        type: spec.type,
+        capabilities: [...spec.capabilities],
+        state,
+        metadata: spec.metadata,
+      });
+      log(
+        "info",
+        `Registered hub ${spec.type}: ${device.name} (${device.model})`,
+      );
+      hubDevices.set(did, {
+        device,
+        tapoConnect: device.tapoConnect,
+        triggerLogId,
+      });
+    } else {
+      hubDevices.get(did).device = device;
+    }
+  }
+
+  const staleHubIds = [...hubDevices.keys()].filter((did) => !seen.has(did));
+  for (const did of staleHubIds) {
+    hubDevices.delete(did);
+    log("info", `Removed stale hub device: ${did}`);
+  }
+}
+
+async function pollHubDevices(cfg, api) {
+  const hubsConfig = cfg.hubs;
+  if (
+    !hubsConfig?.email ||
+    !hubsConfig?.password ||
+    !hubsConfig?.devices?.length
+  ) {
+    return true;
+  }
+
+  const { ignoreSensors } = hubsConfig;
+
+  const byHub = new Map();
+  for (const [did, state] of hubDevices) {
+    const list = byHub.get(state.tapoConnect) || [];
+    list.push({ did, state });
+    byHub.set(state.tapoConnect, list);
+  }
+
+  // No devices registered yet — nothing to poll, so don't signal "offline".
+  if (!byHub.size) return true;
+
+  // Reported to the poll loop so it can back off while every hub is
+  // unreachable, and return to the normal cadence on the next success.
+  let reachable = false;
+
+  for (const [tapoConnect, devices] of byHub) {
+    try {
+      const all = await fetchHubDeviceList(tapoConnect);
+      if (!all) continue;
+      reachable = true;
+
+      for (const { did, state } of devices) {
+        if (
+          ignoreSensors &&
+          state.device.deviceType === "temperature_humidity_sensor"
+        ) {
+          continue;
+        }
+
+        const updated = all.get(state.device.uniqueId);
+        if (!updated) continue;
+
+        state.device = updated;
+
+        const spec = HUB_DEVICE_TYPES[updated.deviceType];
+        if (!spec) continue;
+        if (spec.update) {
+          await spec.update(updated, { did, state, api });
+        } else {
+          api.updateDeviceState(did, spec.updatesFor(updated));
+        }
+      }
+    } catch (e) {
+      log("error", `Poll error for hub: ${e.message}`);
+    }
+  }
+
+  return reachable;
+}
+
+// Fetches the child device list for a hub, re-logging in once if the session
+// has gone stale (TP-Link hub sessions expire and return 403 otherwise).
+// Returns a Map of uniqueId → device, or null if both attempts failed.
+async function fetchHubDeviceList(tapoConnect) {
+  const hubIp = tapoConnect.deviceIp || "unknown";
+
+  try {
+    return await fetchChildDeviceMap(tapoConnect, null);
+  } catch (firstErr) {
+    const now = Date.now();
+    const lastRetry = hubReconnectCooldowns.get(hubIp) || 0;
+    if (now - lastRetry < HUB_RECONNECT_COOLDOWN_MS) {
+      log("debug", `Hub ${hubIp} poll failed (${firstErr.message}); re-login on cooldown, skipping`);
+      return null;
+    }
+    hubReconnectCooldowns.set(hubIp, now);
+    log("warn", `Hub ${hubIp} poll failed (${firstErr.message}) — re-logging in and retrying`);
+    try {
+      await tapoConnect.login();
+      return await fetchChildDeviceMap(tapoConnect, null);
+    } catch (retryErr) {
+      log("error", `Hub ${hubIp} re-login + retry failed: ${retryErr.message}`);
+      return null;
+    }
+  }
+}
+
+async function fetchChildDeviceMap(tapoConnect, logFn) {
+  const all = new Map();
+  let index = 0;
+  let totalDevices = null;
+
+  do {
+    const page = await tapoConnect.getChildDeviceList(index);
+    for (const d of TapoConnect.parseDevices(page, tapoConnect, logFn)) {
+      all.set(d.uniqueId, d);
+    }
+    if (totalDevices === null) {
+      totalDevices = page.sum;
+    }
+    index += 10;
+  } while (index < (totalDevices ?? 0));
+
+  return all;
+}
+
+// ── Snapshot capture + image history ───────────────────────────────────
+async function captureAndStoreSnapshot(did, camState, client, api) {
+  // A masked lens must not produce pictures at all. The camera can hand back a
+  // cached frame from before the mask closed, which would otherwise show up as
+  // a stale, corrupted-looking image in the app.
+  if (camState?.privacyOn === true) return;
+  try {
+    const frame = await client.getSnapshot();
+    if (!frame || frame.length === 0) return;
+
+    // Still snapshots are not live video: injecting them into the MJPEG relay
+    // makes the open live view jump to an older, differently encoded image.
+    // Live subscribers only get frames decoded from the actual video stream.
+
+    // Image history + live-view key so the snapshot is retrievable in the app
+    api.updateDeviceImage(did, "snapshot_latest", frame, "image/jpeg");
+    api.updateDeviceImage(did, "snapshot_live", frame, "image/jpeg");
+  } catch (err) {
+    log("error", "Snapshot error: " + err.message);
+  }
+}
+
+// ── Live view relay (p2p_start / p2p_stop) ─────────────────────────────
+// Two transports:
+//   RTSP  — `rtsp://ip:554/stream1` → ffmpeg → MJPEG (mains cameras)
+//   P2P   — proprietary TCP/8800 media protocol → ffmpeg → MJPEG (all
+//           cameras, required for battery/doorbell models without RTSP)
+function shouldUseP2P(camConfig) {
+  if (camConfig.streamMode === "rtsp") return false;
+  if (camConfig.streamMode === "p2p") return true;
+  if (camConfig.batteryPowered) return true;
+  // auto: default to RTSP only when RTSP credentials are configured
+  return !camConfig.streamUser || !camConfig.streamPassword;
+}
+
+async function startLiveView(did, camState, api) {
+  if (liveViewProcesses.has(did)) {
+    log("debug", `Live view already active for ${camState.config.name}`);
+    return;
+  }
+
+  if (shouldUseP2P(camState.config)) {
+    await startP2pLiveView(did, camState, api);
+  } else {
+    await startRtspLiveView(did, camState.config, api);
+  }
+}
+
+// MPEG-TS byte-alignment: the camera's multipart bodies aren't aligned to
+// 188-byte TS packets (each part may start/end mid-packet). ffmpeg's demuxer
+// needs aligned packets, so sync on the 0x47 sync byte and emit only complete
+// 188-byte packets — same as pytapo's streamer does.
+function createTsAligner(emit) {
+  let buffer = Buffer.alloc(0);
+  return (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+    while (buffer.length >= 188 && buffer[0] !== 0x47) {
+      const idx = buffer.indexOf(0x47, 1);
+      if (idx === -1) {
+        buffer = Buffer.alloc(0);
+        return;
+      }
+      buffer = buffer.subarray(idx);
+    }
+    while (buffer.length >= 188) {
+      emit(buffer.subarray(0, 188));
+      buffer = buffer.subarray(188);
+    }
+  };
+}
+
+function makeMpegFrameHandler(did, api) {
+  let buffer = Buffer.alloc(0);
+  const SOI = Buffer.from([0xff, 0xd8]);
+  const EOI = Buffer.from([0xff, 0xd9]);
+  return (chunk) => {
+    buffer = Buffer.concat([buffer, chunk]);
+
+    // Extract complete JPEG frames from the MJPEG pipe stream
+    while (true) {
+      const soiIdx = buffer.indexOf(SOI);
+      if (soiIdx === -1) break;
+
+      const eoiIdx = buffer.indexOf(EOI, soiIdx + 2);
+      if (eoiIdx === -1) break;
+
+      const jpeg = buffer.subarray(soiIdx, eoiIdx + 2);
+      buffer = buffer.subarray(eoiIdx + 2);
+
+      if (jpeg.length > 0) {
+        api.sendMjpegFrame(did, "main", jpeg);
+        api.updateDeviceImage(did, "snapshot_latest", jpeg, "image/jpeg");
+        // LiveViewSheet requests `snapshot_live` for the full-screen view.
+        api.updateDeviceImage(did, "snapshot_live", jpeg, "image/jpeg");
+      }
+    }
+  };
+}
+
+// Wires the shared ffmpeg plumbing for both live-view transports: debug logs
+// from stderr, MJPEG frame extraction from stdout, and process cleanup.
+// `onDown` runs after the map entry is removed so a P2P sibling socket can be
+// torn down too — otherwise an ffmpeg that dies on its own orphans the 8800
+// connection and keeps the battery camera awake.
+function wireFfmpeg(proc, did, name, api, onDown) {
+  proc.stderr.on("data", (data) => {
+    log("debug", "ffmpeg: " + data.toString());
+  });
+  proc.stdout.on("data", makeMpegFrameHandler(did, api));
+
+  const cleanup = () => {
+    liveViewProcesses.delete(did);
+    try {
+      if (onDown) onDown();
+    } catch (_) {}
+  };
+  proc.on("error", (err) => {
+    log("error", `Live view ffmpeg error for ${name}: ${err.message}`);
+    cleanup();
+  });
+  proc.on("close", (code) => {
+    log(
+      "info",
+      `Live view stopped for ${name}${code !== undefined ? ` (code=${code})` : ""}`,
+    );
+    cleanup();
+  });
+}
+
+// Spawns ffmpeg with the given args, wires up stderr/stdout handling, and
+// returns the child process. Shared by both RTSP and P2P live-view transports.
+//
+// The container image carries no ffmpeg (deliberately — see backend/Dockerfile),
+// so resolve it the same way doimus-tuya does: a system binary when one is on
+// PATH, otherwise the @ffmpeg-installer npm binary. Resolved once and cached.
+let _ffmpegBinary = null;
+function ffmpegBinary() {
+  if (_ffmpegBinary) return _ffmpegBinary;
+  try {
+    const { spawnSync } = require("child_process");
+    const probe = spawnSync("ffmpeg", ["-version"], { timeout: 5000 });
+    if (probe.status === 0) return (_ffmpegBinary = "ffmpeg");
+  } catch (_) {
+    // PATH probe failed — npm-installer next.
+  }
+  try {
+    const installer = require("@ffmpeg-installer/ffmpeg");
+    if (installer && installer.path && fs.existsSync(installer.path)) {
+      return (_ffmpegBinary = installer.path);
+    }
+  } catch (_) {
+    // not installed
+  }
+  // Last resort: spawn will report ENOENT loudly.
+  return (_ffmpegBinary = "ffmpeg");
+}
+
+function spawnFfmpeg(did, name, api, args, stdinMode, onDown) {
+  const { spawn } = require("child_process");
+  const proc = spawn(ffmpegBinary(), args, { stdio: [stdinMode, "pipe", "pipe"] });
+  wireFfmpeg(proc, did, name, api, onDown);
+  return proc;
+}
+
+async function startRtspLiveView(did, camConfig, api) {
+  const rtspUrl = `rtsp://${camConfig.streamUser}:${camConfig.streamPassword}@${camConfig.ipAddress}:554/stream1`;
+
+  log("info", `Starting live view for ${camConfig.name} via ${rtspUrl}`);
+
+  try {
+    const proc = spawnFfmpeg(
+      did,
+      camConfig.name,
+      api,
+      [
+        "-loglevel",
+        "error",
+        "-i",
+        rtspUrl,
+        // Camera metadata can carry an EXIF thumbnail with its own JPEG start
+        // and end markers. The relay splits frames on those markers, so strip
+        // metadata at the source rather than shipping ambiguous frames.
+        "-map_metadata",
+        "-1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "-q:v",
+        "10",
+        "-r",
+        "5", // 5 fps is enough for live view
+        "-vf",
+        "scale=640:-1", // scale down for bandwidth
+        "pipe:1",
+      ],
+      "ignore",
+    );
+
+    liveViewProcesses.set(did, {
+      stop: () => {
+        try {
+          proc.kill("SIGTERM");
+        } catch (e) {
+          log("debug", `proc.kill error: ${e.message}`);
+        }
+      },
+    });
+  } catch (e) {
+    log(
+      "error",
+      `Failed to start live view for ${camConfig.name}: ${e.message}`,
+    );
+  }
+}
+
+// Proprietary TCP/8800 media protocol: digest-auth the camera, pull MPEG-TS,
+// feed ffmpeg stdin, relay MJPEG frames to the app.
+async function startP2pLiveView(did, camState, api) {
+  const camConfig = camState.config;
+
+  log(
+    "info",
+    `Starting live view for ${camConfig.name} via P2P (${camConfig.ipAddress}:8800)`,
+  );
+
+  const client = new TapoStreamClient(
+    (level, msg) => log(level, msg),
+    {
+      ip: camConfig.ipAddress,
+      cloudPassword: camConfig.password,
+      username: camConfig.username || "admin",
+      deviceId: camConfig.deviceId || null,
+      quality: camConfig.streamQuality || "HD",
+    },
+  );
+
+  // Set while stopLiveView tears the whole handle down, so the onDown
+  // callback below knows a client.close() already happened and skips its own.
+  let stopping = false;
+  // Battery cameras need a deep probe: a freshly woken encoder emits
+  // null packets for tens of seconds before the first keyframe (measured
+  // ~30s+ from deep sleep), and the default window expires on that preamble.
+  // analyzeduration/probesize are caps, not costs: a warm camera resolves in
+  // milliseconds, a cold one waits instead of failing.
+  const isBattery = !!camConfig.batteryPowered;
+  const ffmpeg = spawnFfmpeg(
+    did,
+    camConfig.name,
+    api,
+    [
+      "-loglevel",
+      "error",
+      "-fflags",
+      "nobuffer",
+      "-probesize",
+      isBattery ? "2097152" : "65536",
+      "-analyzeduration",
+      isBattery ? "60000000" : "500000",
+      "-f",
+      "mpegts",
+      "-i",
+      "pipe:0",
+      // Strip camera metadata: an EXIF thumbnail carries its own JPEG markers,
+      // which break the relay's frame splitting on the way to the app.
+      "-map_metadata",
+      "-1",
+      "-vcodec",
+      "mjpeg",
+      "-q:v",
+      "10",
+      "-r",
+      "5",
+      "-vf",
+      "scale=640:-1",
+      "-f",
+      "mjpeg",
+      "pipe:1",
+    ],
+    "pipe",
+    // ffmpeg dying on its own (empty stdin when the camera sends nothing)
+    // must not orphan the 8800 session — a battery camera held open this way
+    // never sleeps. Close it unless stopLiveView already tore the whole
+    // handle down first (`stopping` is set there before close() runs).
+    () => {
+      if (!stopping) {
+        try {
+          client.close();
+        } catch (_) {}
+      }
+    },
+  );
+
+  let streamError = null;
+  // Real video, not just channel activity: a waking encoder emits null
+  // packets (PID 8191) for seconds before the first frames. Counting any
+  // packet as "media" disarms the re-wake while ffmpeg is still starving.
+  let gotMedia = false;
+  let gotParts = false;
+  const alignTs = createTsAligner((ts) => {
+    gotParts = true;
+    if (!gotMedia) {
+      for (let o = 0; o + 188 <= ts.length; o += 188) {
+        if (ts[o] !== 0x47) continue;
+        const pid = ((ts[o + 1] & 0x1f) << 8) | ts[o + 2];
+        if (pid !== 0x1fff) {
+          gotMedia = true;
+          break;
+        }
+      }
+    }
+    if (streamError || !ffmpeg.stdin || ffmpeg.stdin.destroyed) return;
+    ffmpeg.stdin.write(ts);
+  });
+  client.on("data", alignTs);
+  client.on("error", (err) => {
+    streamError = err;
+    log("error", `P2P stream error for ${camConfig.name}: ${err.message}`);
+  });
+  client.on("close", () => {
+    log("debug", `P2P stream closed for ${camConfig.name}`);
+  });
+
+  // A connected-but-dark P2P session means the camera answered the :8800
+  // digest handshake while still half-awake. The preview request itself is
+  // what wakes it — proven live against a sleeping C410 (443 down, media <1s
+  // after connect) — so the recovery is a second connect, not an HTTPS write:
+  // no LED pulse, no visible side effect. Two cases: absolute silence (no
+  // parts at all) gets one reconnect; a null-packet preamble (parts but no
+  // video yet) just needs patience, since reconnecting restarts the preamble.
+  // Bounded: one re-wake, then the session is handed to ffmpeg as before.
+  let rewakeTimer = null;
+  const maybeRewake = () => {
+    if (stopping || gotMedia || rewakeTimer === null || !camConfig.batteryPowered) {
+      return;
+    }
+    rewakeTimer = null;
+    if (gotParts) {
+      log("debug", `${camConfig.name}: session has parts but no video yet — leaving it open for the encoder to catch up`);
+      return;
+    }
+    (async () => {
+      try {
+        log("debug", `${camConfig.name}: session silent, re-waking with a fresh P2P connect`);
+        client.close();
+        await client.connect();
+        log("info", `P2P stream re-connected for ${camConfig.name}`);
+      } catch (e) {
+        log("debug", `${camConfig.name}: P2P re-wake failed (${e.message})`);
+      }
+    })().catch(() => {});
+  };
+
+  liveViewProcesses.set(did, {
+    stop: () => {
+      stopping = true;
+      if (rewakeTimer) {
+        clearTimeout(rewakeTimer);
+        rewakeTimer = null;
+      }
+      client.close();
+      try {
+        ffmpeg.kill("SIGTERM");
+      } catch (e) {
+        log("debug", `ffmpeg.kill error: ${e.message}`);
+      }
+    },
+  });
+
+  // Battery cameras wake slowly; retry the 8800 connect a few times.
+  const maxAttempts = camConfig.batteryPowered ? 4 : 1;
+  // How long the connected session may stay dark before the re-wake fires:
+  // long enough for a slow encoder to emit past its null-packet preamble,
+  // short enough that the viewer is not staring at black.
+  const SILENT_STREAM_GRACE_MS = 20000;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await client.connect();
+      log("info", `P2P stream connected for ${camConfig.name}`);
+      if (stopping) {
+        liveViewProcesses.delete(did);
+        return;
+      }
+      if (!gotMedia && camConfig.batteryPowered) {
+        rewakeTimer = setTimeout(maybeRewake, SILENT_STREAM_GRACE_MS);
+      }
+      return;
+    } catch (err) {
+      log(
+        "warn",
+        `P2P connect attempt ${attempt}/${maxAttempts} failed for ${camConfig.name}: ${err.message}`,
+      );
+      if (attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
+  }
+  log(
+    "error",
+    `Giving up on P2P stream for ${camConfig.name} — is the camera awake?`,
+  );
+  client.close();
+  try {
+    ffmpeg.kill("SIGTERM");
+  } catch (e) {
+    log("debug", `ffmpeg.kill error: ${e.message}`);
+  }
+  liveViewProcesses.delete(did);
+}
+
+function stopLiveView(did) {
+  const handle = liveViewProcesses.get(did);
+  if (!handle) return;
+  log("info", `Stopping live view for ${did}`);
+  try {
+    handle.stop();
+  } catch (_) {}
+  liveViewProcesses.delete(did);
+}
+
+const CAMERA_STATE_REFRESH_CACHE_MS = 3 * 60 * 1000;
+
+function stateRefreshIsFresh(camState) {
+  return Date.now() - (camState._lastStateRefresh || 0) < CAMERA_STATE_REFRESH_CACHE_MS;
+}
+
+// On-demand status + battery read for cameras that are not periodically polled
+// (battery/doorbell models). Never throws: a sleeping camera is a normal state,
+// not an error. Mains cameras keep their poll loop, so this is only used for
+// battery ones. Only values actually read are surfaced — never a placeholder.
+async function refreshCameraState(did, camState, api, { force = false } = {}) {
+  if (!force && stateRefreshIsFresh(camState)) return;
+  const camConfig = camState.config;
+  camState._lastStateRefresh = Date.now();
+  try {
+    const status = await camState.client.getStatus();
+    camState.status = status;
+
+    // The camera just answered, so it is the authority on its own lens state:
+    // keep the plugin's copy in step with what the app shows, and deliver a
+    // lens-mask change it did not take earlier.
+    applyPrivacy(did, camState, api, resolvePrivacyFromStatus(status));
+    pushPendingLensMask(camState);
+
+    const updates = cameraUpdates(camConfig, status);
+
+    if (camState.isBatteryPowered && !camConfig.disableBatteryReporting) {
+      const batteryInfo = await camState.client
+        .getBatteryInfo()
+        .catch(() => null);
+      if (batteryInfo?.percent != null) updates.battery = batteryInfo.percent;
+      if (batteryInfo?.low != null) updates.battery_low = batteryInfo.low;
+    }
+
+    api.updateDeviceState(did, updates);
+  } catch (e) {
+    camState._lastStateRefresh = 0;
+    log("debug", `On-demand refresh failed for ${camConfig.name}: ${e.message}`);
+  }
+}
+
+// TCP reachability probe of a camera's control port. Never throws: a camera
+// that does not answer — or that has no address yet — is simply unreachable.
+function probeReachable(ip) {
+  if (!ip) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const socket = require("net").createConnection({ host: ip, port: 443 });
+    const timer = setTimeout(() => { try { socket.destroy(); } catch (_) {} resolve(false); }, 2000);
+    socket.on("connect", () => { clearTimeout(timer); try { socket.destroy(); } catch (_) {} resolve(true); });
+    socket.on("error", () => { clearTimeout(timer); resolve(false); });
+  });
+}
+
+// How often a battery camera is checked for a wake-up.
+//
+// A battery camera has no event channel, so reachability *is* its motion
+// signal: the shorter this interval, the sooner a wake-up is seen — and the
+// more traffic the camera sees. A per-camera value
+// (cameras[].batteryWakeInterval) wins over the global one, which wins over
+// this default.
+const DEFAULT_BATTERY_WAKE_INTERVAL_MS = 60 * 1000;
+
+// A masked camera is not probed at all — but the plugin has to be able to
+// notice that the mask was lifted somewhere else (the Tapo app), so a masked
+// camera is re-checked this rarely: long enough to be irrelevant for the
+// battery, short enough that a stale mask does not last.
+const MASKED_RECHECK_INTERVAL_MS = 10 * 60 * 1000;
+
+// How long a motion pulse lasts before the plugin clears it again.
+const WAKE_MOTION_PULSE_MS = 60 * 1000;
+
+// The privacy state of the cameras, kept across plugin restarts.
+//
+// A battery camera that is asleep cannot be asked whether its lens is
+// covered, and a masked camera is not probed, so it is never asked either.
+// Without a record of the last known state the plugin would go back to
+// probing a camera the user deliberately closed. Keyed by camera id: the
+// address cache is keyed by MAC and a hand-added camera has none.
+const PRIVACY_STATE_FILE = path.join(
+  process.env.DOIMUS_DATA || path.join(os.homedir(), ".doimus"),
+  "doimus-tapo-kasa-privacy.json",
+);
+
+function loadPrivacyState() {
+  try {
+    return JSON.parse(fs.readFileSync(PRIVACY_STATE_FILE, "utf8")) || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function savePrivacyState(cameraId, privacyOn) {
+  if (!cameraId) return;
+  try {
+    const state = loadPrivacyState();
+    state[cameraId] = { privacyOn: !!privacyOn };
+    fs.mkdirSync(path.dirname(PRIVACY_STATE_FILE), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(PRIVACY_STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+  } catch (_) {
+    // Best effort — a lost record only means we probe a masked camera again.
+  }
+}
+
+// Whether the lens is covered, as far as the camera has told us.
+//
+//   true  — the camera answered and its lens is covered.
+//   false — the camera answered and its lens is open.
+//   null  — nobody answered, so the state is unknown and must not be guessed:
+//           guessing "covered" would silence an open camera, and guessing
+//           "open" would probe a camera the user closed.
+function resolvePrivacyFromStatus(status) {
+  if (status?.eyes === false) return true;
+  if (status?.eyes === true) return false;
+  return null;
+}
+
+// The wake-probe interval for one camera. `0` on either side means "not set":
+// the per-camera field defaults to 0 so a camera inherits the global value
+// instead of pinning a cadence of its own.
+function batteryWakeIntervalMs(cfg, camConfig) {
+  const perCamera = Number(camConfig?.batteryWakeInterval) || 0;
+  if (perCamera > 0) return perCamera;
+  const global = Number(cfg?.batteryWakeInterval) || 0;
+  if (global > 0) return global;
+  return DEFAULT_BATTERY_WAKE_INTERVAL_MS;
+}
+
+// The one place the plugin's privacy state changes, so the camera, the
+// persisted record, the published state and the probe decision cannot drift
+// apart. `null` means unknown and changes nothing.
+function applyPrivacy(did, camState, api, privacyOn) {
+  if (privacyOn === null || privacyOn === undefined) return;
+  const was = camState.privacyOn;
+  camState.privacyOn = privacyOn;
+  if (camState.status) camState.status.eyes = !privacyOn;
+  savePrivacyState(did, privacyOn);
+  if (was === privacyOn) return;
+  api.updateDeviceState(did, { privacy_mode: privacyOn });
+  if (privacyOn) {
+    // Masked: the camera is not watched any more, so a motion that was
+    // pending is no longer meaningful.
+    if (camState._wakeMotionTimer) {
+      clearTimeout(camState._wakeMotionTimer);
+      camState._wakeMotionTimer = null;
+    }
+    api.updateDeviceState(did, { motion: false });
+    camState._lastMaskedCheck = Date.now();
+    log("debug", `${camState.config.name}: lens covered — the wake probe is paused`);
+  } else {
+    // Unmasked: the first probe afterwards is a baseline, not a wake-up.
+    camState._needsBaseline = true;
+    log("debug", `${camState.config.name}: lens open — the wake probe resumes`);
+  }
+}
+
+// Push a lens-mask change the camera did not accept yet — a camera that is
+// asleep cannot take it, and the user's intent must not be lost with it.
+// The camera stays the authority on its own lens state: the plugin only
+// claims "masked" once the camera has confirmed it.
+function pushPendingLensMask(camState) {
+  if (camState._pendingLensMask === null || camState._pendingLensMask === undefined) {
+    return;
+  }
+  const wanted = camState._pendingLensMask;
+  camState._pendingLensMask = null;
+  camState.client
+    .setStatus("eyes", wanted)
+    .then(() => {
+      log("info", `${camState.config.name}: the pending lens mask change was applied`);
+    })
+    .catch((e) => {
+      camState._pendingLensMask = wanted;
+      log(
+        "debug",
+        `Pending lens mask change still not applied for ${camState.config.name}: ${e.message}`,
+      );
+    });
+}
+
+// One wake-detection cycle for a battery camera.
+//
+// A battery camera is asleep (its address does not answer) until its PIR
+// sensor wakes it, so reachability is the only local motion signal it has.
+// The probe is one TCP connect and no API call, so it is the cheapest
+// interaction available — but it is still the only traffic a sleeping camera
+// ever sees. A camera whose lens is covered is not probed at all: the hub
+// suppresses its motion push anyway, so the probe would buy nothing.
+//
+// Returns the delay before the next cycle.
+async function wakeCycle({ did, camState, api, cfg }) {
+  const interval = batteryWakeIntervalMs(cfg, camState.config);
+
+  if (camState.privacyOn === true) {
+    // Masked: do not touch the camera. A slow re-check keeps the state
+    // honest, because the mask can be lifted in the Tapo app where the
+    // plugin cannot see it.
+    const sinceCheck = Date.now() - (camState._lastMaskedCheck || 0);
+    if (sinceCheck < MASKED_RECHECK_INTERVAL_MS) return interval;
+    camState._lastMaskedCheck = Date.now();
+    const maskedIp = camState.config.ipAddress;
+    if (!maskedIp) return interval;
+    if (!(await probeReachable(maskedIp))) return interval;
+    // It is awake: the cheapest moment to learn whether the lens is still
+    // covered, and to read the battery it is answering for anyway.
+    await refreshCameraState(did, camState, api);
+    return interval;
+  }
+
+  const ip = camState.config.ipAddress;
+  if (!ip) {
+    // No address yet: keep the loop alive, so a later discovery cycle that
+    // fills the address in starts detecting motion. Returning without
+    // re-arming used to end the detection for good.
+    return interval;
+  }
+
+  const reachable = await probeReachable(ip);
+  const prev = camState._lastWakeReachable;
+  camState._lastWakeReachable = reachable;
+  if (reachable) {
+    // The camera is awake: a lens-mask change it did not take earlier can
+    // be delivered now.
+    pushPendingLensMask(camState);
+  }
+  if (prev !== reachable) {
+    // The camera's sleep/wake cycle, as the plugin sees it. A camera that
+    // flips every couple of probes is being woken by something — often by
+    // the probe itself.
+    log(
+      "debug",
+      `${camState.config.name}: ${reachable ? "awake" : "asleep"}`,
+    );
+  }
+
+  // The first probe after the mask was lifted is a baseline, not a wake-up:
+  // the edge detector below only knows "was not reachable before".
+  if (camState._needsBaseline) {
+    camState._needsBaseline = false;
+    return interval;
+  }
+
+  const wakeEdge = prev !== true;
+  if (reachable && wakeEdge && !liveViewProcesses.has(did)) {
+    // The camera just woke (PIR motion): report motion and read the state it
+    // is already awake to answer. Battery cameras have no poll loop, so this
+    // is the only chance to refresh toggles that changed in the Tapo app.
+    if (camState._wakeMotionTimer) clearTimeout(camState._wakeMotionTimer);
+    api.updateDeviceState(did, { motion: true });
+    camState._wakeMotionTimer = setTimeout(() => {
+      if (cameraDevices.has(did)) api.updateDeviceState(did, { motion: false });
+      camState._wakeMotionTimer = null;
+    }, WAKE_MOTION_PULSE_MS);
+    refreshCameraState(did, camState, api, { force: true });
+  } else if (!reachable) {
+    // Went to sleep: clear pending reset and mark idle.
+    if (camState._wakeMotionTimer) {
+      clearTimeout(camState._wakeMotionTimer);
+      camState._wakeMotionTimer = null;
+    }
+    api.updateDeviceState(did, { motion: false });
+  }
+  return interval;
+}
+
+// ── Camera discovery ──────────────────────────────────────────────────
+// The camera's MAC identifies it; a manually configured camera has no MAC,
+// so its LAN address identifies it instead.
+function makeCameraId(camConfig) {
+  return `camera-${camConfig.mac || camConfig.ipAddress || camConfig.name}`;
+}
+
+// Doorbell/battery model prefixes: no RTSP/ONVIF, must stream over the
+// proprietary TCP/8800 media protocol.
+const BATTERY_CAMERA_MODEL = /^(c420|c425|c402|c403|c410|c700|c710|c720|d230|d235|d210|d130)/i;
+
+function isBatteryCameraModel(model) {
+  return BATTERY_CAMERA_MODEL.test(model || "");
+}
+
+function isDoorbellModel(model) {
+  return /^(d230|d235|d210|d130)/i.test(model || "");
+}
+
+// How long the hub holds a battery camera's motion push back.
+//
+// A battery camera's motion signal is its WiFi wake-up, not a real event: the
+// camera answers a ping, the plugin calls that motion, and one movement can
+// raise several motion edges in a row. The window is declared to the hub, which
+// debounces the push only — the motion itself is still detected, still reported
+// to the app and still in its activity history.
+const DEFAULT_BATTERY_MOTION_COOLDOWN_MS = 5 * 60 * 1000;
+
+function batteryMotionCooldownMs(cfg) {
+  const configured = cfg.notifications?.batteryMotionCooldownMs;
+  const ms = configured == null ? DEFAULT_BATTERY_MOTION_COOLDOWN_MS : Number(configured);
+  return Number.isFinite(ms) && ms > 0 ? ms : 0;
+}
+
+// localOnly policy: an account camera the LAN sweep missed this cycle is kept
+// only when its last known address is on the local subnet — asleep or slow to
+// answer here, not somewhere else. With no detectable subnet we cannot tell, so
+// we keep it rather than dropping a camera that is probably just asleep.
+function isLocalAddress(ip, subnet) {
+  if (!subnet) return true;
+  if (!ip) return false;
+  return ipInSubnet(ip, subnet);
+}
+
+// Best-effort probe of a camera's control API. Never throws: a camera that
+// does not answer is reported as unreachable so the caller can still register
+// it (and therefore keep it listed) instead of failing out of discovery.
+async function probeCamera(client, camConfig, model) {
+  let battery = null;
+  try {
+    await client.getStok();
+    const status = await client.getStatus();
+    const deviceType = await client.getDeviceType();
+    const wantsBattery =
+      (camConfig.batteryPowered || false) && !camConfig.disableBatteryReporting;
+    if (wantsBattery) {
+      battery = await client.getBatteryInfo().catch(() => null);
+    }
+    return {
+      reachable: true,
+      status: status || {},
+      isDoorbell: deviceType === "doorbell" || isDoorbellModel(model),
+      battery,
+    };
+  } catch (e) {
+    log(
+      "warn",
+      `Camera '${camConfig.name}' is not reachable right now (${e.message}); registering it offline`,
+    );
+    return {
+      reachable: false,
+      status: {},
+      isDoorbell: isDoorbellModel(model),
+      battery,
+    };
+  }
+}
+
+// Cloud device list → camera configs, resolving LAN IPs via TDP discovery
+// (matched by MAC, same as the official app). Returns
+//   { configs: Map key → config, deviceIds: Set, ok }
+// `deviceIds` lists every camera in the account so asleep/battery cameras
+// that aren't on the LAN right now can be retained by the caller. `ok` is
+// false when the account list could not be read at all (no credentials, login
+// failure, API error) — the caller must not treat that as "no cameras".
+async function discoverCamerasFromCloud(cfg) {
+  const hubsConfig = cfg.hubs;
+  if (!hubsConfig?.email || !hubsConfig?.password) {
+    log("debug", "No cloud credentials, skipping camera cloud discovery");
+    return { configs: new Map(), deviceIds: new Set(), ok: false };
+  }
+
+  const cloud = new TapoCloudClient(
+    (level, msg) => log(level, msg),
+    hubsConfig.email,
+    hubsConfig.password,
+  );
+
+  let list;
+  try {
+    list = await cloud.getDeviceList();
+  } catch (e) {
+    log("error", `Camera cloud discovery failed: ${e.message}`);
+    return { configs: new Map(), deviceIds: new Set(), ok: false };
+  }
+
+  const cloudCameras = list.filter((d) => {
+    const type = String(d.deviceType || "").toUpperCase();
+    return (
+      type.includes("TAPOCAMERA") ||
+      type.includes("IPCAMERA") ||
+      isDoorbellModel(d.deviceModel)
+    );
+  });
+  const deviceIds = new Set(
+    cloudCameras.map((d) => d.deviceId).filter(Boolean),
+  );
+  if (!cloudCameras.length) {
+    // A non-empty account list that matches no camera is the silent version of
+    // "no cameras listed", so say which types were seen: the filter keys off the
+    // vendor's deviceType vocabulary and that is what would have to change.
+    if (list.length) {
+      const types = [
+        ...new Set(list.map((d) => String(d.deviceType || "?")).sort()),
+      ];
+      log(
+        "warn",
+        `Cloud lists ${list.length} device(s) but none look like a camera; deviceTypes seen: ${types.join(", ")}`,
+      );
+    }
+    return { configs: new Map(), deviceIds, ok: true };
+  }
+
+  log("debug", `Cloud lists ${cloudCameras.length} camera device(s), probing LAN…`);
+  // Determine the LAN subnet: explicit config wins; otherwise auto-detect
+  // from the route table (works on the Pi with host networking). Broadcast
+  // is used when no subnet can be determined.
+  const subnet =
+    cfg.cloud?.subnet ||
+    detectSubnet() ||
+    null;
+  const tdpDevices = await discoverDevices(
+    (level, msg) => log(level, msg),
+    cfg.cloud?.discoveryTimeout || 4000,
+    subnet,
+  );
+  const byMac = new Map(
+    tdpDevices.map((d) => [d.mac.replace(/[:-]/g, "").toLowerCase(), d]),
+  );
+
+  // When localOnly is on (the default), the account only names the cameras that
+  // are actually here. A camera the LAN sweep missed this cycle is still kept
+  // when its last known address sits on the local subnet — asleep or slow to
+  // answer, not gone. One last seen on another subnet, or never seen at all,
+  // belongs somewhere else (a second home, another VLAN) and is left out rather
+  // than listed as an unreachable device. With no detectable subnet we keep it.
+  const localOnly = cfg.cloud?.localOnly !== false;
+
+  const configs = new Map();
+  const cache = loadCameraCache();
+  let fromCache = 0;
+  let offline = 0;
+  let offLan = 0;
+  for (const dev of cloudCameras) {
+    const mac = (dev.deviceMac || dev.mac || "")
+      .replace(/[:-]/g, "")
+      .toLowerCase();
+    const tdp = mac ? byMac.get(mac) : null;
+    const cached = mac ? cache[mac] : null;
+    if (!tdp && localOnly && !isLocalAddress(cached?.ipAddress, subnet)) {
+      offLan++;
+      log(
+        "debug",
+        `Skipping ${dev.deviceName} (mac ${mac || "?"}): in the account but not on this LAN`,
+      );
+      continue;
+    }
+    if (!tdp) {
+      if (cached) {
+        // Still in the account, just not answering the sweep right now. Keep it
+        // registered with the address we saw last, instead of dropping it — a
+        // dropped camera disappears from the app until the next restart happens
+        // to catch it awake.
+        fromCache++;
+        log(
+          "debug",
+          `No LAN device found for ${dev.deviceName} (mac ${mac}); using last known address ${cached.ipAddress}`,
+        );
+      } else {
+        // In the account but we have no address for it yet. Register it anyway
+        // (offline, without an address) — dropping it here is exactly what made
+        // cameras vanish from the app when a sweep missed them. The next sweep
+        // fills the address in.
+        offline++;
+        log(
+          "debug",
+          `No LAN device found for ${dev.deviceName} (mac ${mac || "?"}); camera asleep or on another VLAN, registering offline`,
+        );
+      }
+    }
+
+    const model = dev.deviceModel || tdp?.deviceModel || cached?.deviceModel || "";
+    const config = cameraConfig({
+      name: dev.deviceName || dev.alias || tdp?.deviceName || cached?.name || model,
+      ipAddress: tdp?.ip || cached?.ipAddress || null,
+      deviceId: dev.deviceId || tdp?.deviceId || cached?.deviceId,
+      mac,
+      password: hubsConfig.password,
+      batteryPowered: isBatteryCameraModel(model),
+      deviceModel: model,
+    });
+    configs.set(config.deviceId || config.mac, config);
+    if (mac && config.ipAddress) {
+      cache[mac] = {
+        mac,
+        ipAddress: config.ipAddress,
+        deviceId: config.deviceId,
+        name: config.name,
+        deviceModel: model,
+        batteryPowered: config.batteryPowered,
+      };
+    }
+  }
+  saveCameraCache(cache);
+  log(
+    "info",
+    `Cloud discovery resolved ${configs.size} camera(s) — ${configs.size - fromCache - offline} on the LAN, ${fromCache} from the last known address, ${offline} offline` +
+      (offLan ? `, ${offLan} not on this LAN (skipped)` : ""),
+  );
+  return { configs, deviceIds, ok: true };
+}
+
+async function discoverCameras(cfg, api) {
+  const cameras = cfg.cameras || [];
+  const localOnly = cfg.cloud?.localOnly !== false;
+  const subnet = cfg.cloud?.subnet || detectSubnet() || null;
+  const motionCooldownMs = batteryMotionCooldownMs(cfg);
+
+  const seen = new Set();
+
+  // Merge manually configured cameras with cloud-discovered ones. Manual
+  // configs win when they match a cloud device by MAC or name. Registered
+  // cloud cameras that are still in the account but asleep/off-LAN right now
+  // are retained with their last known config instead of being dropped —
+  // unless localOnly is on and their last address is on another subnet.
+  const {
+    configs: cloudConfigs,
+    deviceIds: cloudDeviceIds,
+    ok: cloudOk,
+  } =
+    cfg.cloud?.discoverCameras === false
+      ? { configs: new Map(), deviceIds: new Set(), ok: true }
+      : await discoverCamerasFromCloud(cfg);
+
+  const merged = new Map();
+  for (const [, cc] of cloudConfigs) {
+    merged.set(cc.mac, cc);
+  }
+  if (!cloudOk) {
+    // The account list could not be read. That is not evidence that the
+    // account's cameras are gone, so fall back to the addresses we remembered
+    // and keep them registered instead of pruning them out of the hub.
+    for (const cached of cachedCameraConfigs(cfg)) {
+      if (merged.has(cached.mac)) continue;
+      if (localOnly && !isLocalAddress(cached.ipAddress, subnet)) continue;
+      merged.set(cached.mac, cached);
+    }
+  }
+  for (const [did, state] of cameraDevices) {
+    const cfgEntry = state.config;
+    if (
+      cfgEntry?.fromCloud &&
+      cfgEntry.deviceId &&
+      cloudDeviceIds.has(cfgEntry.deviceId) &&
+      !merged.has(cfgEntry.mac) &&
+      (!localOnly || isLocalAddress(cfgEntry.ipAddress, subnet))
+    ) {
+      merged.set(cfgEntry.mac, cfgEntry);
+    }
+  }
+  for (const manual of cameras) {
+    if (!manual?.name && !manual?.ipAddress) continue;
+    const key = manual.mac || (manual.ipAddress && manual.name);
+    merged.set(key || `manual-${manual.name}`, manual);
+  }
+
+  for (const camConfig of merged.values()) {
+    // Skip empty camera rows (left behind by the app config editor)
+    if (!camConfig?.name && !camConfig?.ipAddress) {
+      continue;
+    }
+
+    const did = makeCameraId(camConfig);
+    seen.add(did);
+
+    // Credentials are required to talk to a camera at all, a LAN address is
+    // not: a camera known from the account (or from the address cache) stays
+    // registered even while it is unreachable, and a later sweep fills the
+    // address in. Only hand-configured cameras must carry an address.
+    if (
+      (!camConfig?.ipAddress && !camConfig?.fromCloud) ||
+      !camConfig?.password ||
+      !camConfig?.username
+    ) {
+      log(
+        "warn",
+        `Skipping camera '${camConfig?.name || "unnamed"}': ipAddress, username and password are required to connect`,
+      );
+      continue;
+    }
+
+    if (!cameraDevices.has(did)) {
+      const client = new TapoCameraClient(
+        (level, msg) => log(level, msg),
+        camConfig,
+      );
+
+      try {
+        const model = camConfig.deviceModel || "";
+        // Reachability is not a precondition for being listed: a camera that is
+        // asleep, slow to wake or briefly unreachable is still registered (with
+        // default state) and corrected by the poll once it answers.
+        const probe = await probeCamera(client, camConfig, model);
+        const status = probe.status;
+        const isDoorbell = probe.isDoorbell;
+        const isBatteryPowered = camConfig.batteryPowered || false;
+
+        const capabilities = [];
+        for (const toggle of CAMERA_TOGGLES) {
+          if (camConfig[toggle.flag]) continue;
+          capabilities.push(toggle.cap);
+        }
+        // An offline camera has no status to report: publish no toggle values
+        // instead of defaults, so the hub keeps the last values it read.
+        const state = cameraUpdates(camConfig, status);
+
+        capabilities.push("motion");
+        state.motion = false;
+
+        // Live view via RTSP → MJPEG relay
+        capabilities.push("p2p_start");
+        capabilities.push("p2p_stop");
+
+        // Camera present (drives camera UI in the app)
+        capabilities.push("video");
+
+        // Doorbell support
+        if (isDoorbell) {
+          capabilities.push("doorbell");
+          state.doorbell = false;
+        }
+
+        // Battery support for battery-powered cameras. The capabilities are
+        // always declared so the values can be updated later, but only a value
+        // we actually read is surfaced — never a placeholder 100%.
+        if (isBatteryPowered && !camConfig.disableBatteryReporting) {
+          capabilities.push("battery");
+          capabilities.push("battery_low");
+          if (probe.battery?.percent != null) state.battery = probe.battery.percent;
+          if (probe.battery?.low != null) state.battery_low = probe.battery.low;
+        }
+
+        const finalType = isDoorbell ? "doorbell" : "camera";
+
+        const uiRows = [];
+        for (const toggle of CAMERA_TOGGLES) {
+          if (camConfig[toggle.flag]) continue;
+          uiRows.push({ type: "toggle", key: toggle.cap, label: toggle.label });
+        }
+        // No "Live view" button: live view is viewer-initiated from the app's
+        // native camera view (which also drives teardown via the hub). A
+        // plugin-declared button would start a relay with no matching stop.
+
+        // A battery camera's motion is a wake-up, so the hub debounces the push
+        // for it. Mains-powered cameras report real events and are left alone.
+        const notificationCooldown =
+          isBatteryPowered && motionCooldownMs > 0 ? { motion: motionCooldownMs } : null;
+
+        api.registerDevice({
+          id: did,
+          name: camConfig.name,
+          type: finalType,
+          capabilities,
+          state,
+          metadata: {
+            ui: {
+              sections: [{ title: "Camera", rows: uiRows }],
+            },
+            ...(notificationCooldown
+              ? { notification_cooldown: notificationCooldown }
+              : {}),
+          },
+        });
+        log(
+          "info",
+          `Registered ${finalType}: ${camConfig.name} (${camConfig.ipAddress || "no LAN address yet"})${probe.reachable ? "" : " — offline"}`,
+        );
+        cameraDevices.set(did, {
+          config: camConfig,
+          client,
+          status,
+          isDoorbell,
+          isBatteryPowered,
+          // Whether the lens is covered, as far as we know it: from the
+          // camera when it answered, otherwise from the last record we kept.
+          // `null` means unknown — nobody answered, so nothing is guessed.
+          privacyOn: probe.reachable
+            ? resolvePrivacyFromStatus(status)
+            : (loadPrivacyState()[did]?.privacyOn ?? null),
+        });
+        // The camera answered, so its own answer is the truth: keep it for
+        // the next start, when it may be asleep and cannot be asked.
+        if (probe.reachable) {
+          const privacy = resolvePrivacyFromStatus(status);
+          if (privacy !== null) savePrivacyState(did, privacy);
+        }
+        if (cameraDevices.get(did).privacyOn === true) {
+          log(
+            "debug",
+            `${camConfig.name}: lens covered — the wake probe is paused for this camera`,
+          );
+        }
+
+        // ── ONVIF event detection (motion + doorbell) ─────────────────
+        // Only open an ONVIF subscription when it is actually used: motion
+        // triggers event-driven snapshots (snapshotOnMotion, default on) or
+        // the doorbell needs its pressed event. Cameras that snapshot on the
+        // periodic poll only (snapshotOnMotion: false, not a doorbell) skip
+        // the extra ONVIF session entirely. A camera registered offline gets
+        // its subscription on the first poll that reaches it, so events still
+        // work once it wakes up.
+        //
+        // Battery/doorbell models have no ONVIF endpoint (see the model table
+        // above), so an attempt would only fail — and wake the camera — on
+        // every cycle. Skip it for them; their state is read on demand.
+        const needsOnvifEvents =
+          !camConfig.batteryPowered &&
+          (camConfig.snapshotOnMotion !== false || isDoorbell);
+        let onvifReady = false;
+        const setupOnvifEvents = async () => {
+          if (onvifReady || !needsOnvifEvents) return;
+          try {
+            const eventEmitter = await client.getEventEmitter();
+            eventEmitter.on("motion", (motionDetected) => {
+              api.updateDeviceState(did, { motion: motionDetected });
+              // Event-driven snapshot capture: trigger on motion start
+              if (motionDetected && camConfig.snapshotOnMotion) {
+                const now = Date.now();
+                const cooldownMs = camConfig.snapshotCooldown || 5000;
+                const last = snapshotCooldowns.get(did) || 0;
+                if (now - last >= cooldownMs) {
+                  snapshotCooldowns.set(did, now);
+                  captureAndStoreSnapshot(did, camState, client, api);
+                }
+              }
+            });
+            if (isDoorbell) {
+              eventEmitter.on("doorbell", (pressed) => {
+                if (pressed) {
+                  if (doorbellTimers.has(did)) {
+                    clearTimeout(doorbellTimers.get(did));
+                  }
+                  api.updateDeviceState(did, { doorbell: true });
+                  doorbellTimers.set(
+                    did,
+                    setTimeout(() => {
+                      api.updateDeviceState(did, { doorbell: false });
+                      doorbellTimers.delete(did);
+                    }, 5000),
+                  );
+                }
+              });
+            }
+            onvifReady = true;
+          } catch (e) {
+            log(
+              "debug",
+              `ONVIF event detection unavailable for ${camConfig.name}: ${e.message}`,
+            );
+          }
+        };
+        await setupOnvifEvents();
+
+        // ── Periodic status + snapshot poll ────────────────────────
+        // Recursive setTimeout with an in-flight guard: a slow / sleeping
+        // camera can't stack overlapping polls, and an unreachable one backs
+        // off to 3x the interval until a poll succeeds again. Battery/doorbell
+        // models are not polled at all — every control request wakes them — so
+        // they are refreshed on demand instead (see refreshCameraState).
+        const pullInterval = camConfig.pullInterval || 60000;
+        const offlineInterval = pullInterval * 3;
+        const epoch = pollEpoch;
+        let polling = false;
+        const poll = async () => {
+          if (polling || epoch !== pollEpoch || !cameraDevices.has(did)) return;
+          polling = true;
+          let online = true;
+          try {
+            const newStatus = await client.getStatus();
+            cameraDevices.get(did).status = newStatus;
+
+            const updates = cameraUpdates(camConfig, newStatus);
+
+            // Battery update for battery-powered cameras
+            if (isBatteryPowered && !camConfig.disableBatteryReporting) {
+              const batteryInfo = await client.getBatteryInfo();
+              if (batteryInfo && batteryInfo.percent !== undefined) {
+                updates.battery = batteryInfo.percent;
+                updates.battery_low = batteryInfo.low ?? false;
+              }
+            }
+
+            api.updateDeviceState(did, updates);
+
+            // A camera registered offline picks up its ONVIF subscription on
+            // the first poll that reaches it, so motion and doorbell events
+            // still work once it wakes up.
+            await setupOnvifEvents();
+          } catch (e) {
+            online = false;
+            log("debug", `Poll error for camera ${did}: ${e.message}`);
+          }
+
+          // Periodic snapshot capture only when explicitly opted out of
+          // motion-triggered snapshots (default `snapshotOnMotion: true`,
+          // which battery cameras rely on to save power).
+          if (camConfig.snapshotOnMotion === false) {
+            await captureAndStoreSnapshot(did, camState, client, api);
+          }
+
+          polling = false;
+          if (epoch === pollEpoch && cameraDevices.has(did)) {
+            const next = setTimeout(
+              poll,
+              online ? pullInterval : offlineInterval,
+            );
+            next.unref();
+            cameraPollTimers.set(did, next);
+          }
+        };
+        if (isBatteryPowered) {
+        // Battery cameras have no ONVIF endpoint and must not be polled (every
+        // control request wakes them). A battery camera is asleep (IP down) until
+        // PIR motion wakes it, so reachability itself IS the motion signal:
+        // when the TCP probe succeeds we treat it as motion. No encrypted API
+        // calls are made, so this is cheap for the battery — and a camera whose
+        // lens is covered is not probed at all.
+        const wakeCheck = async () => {
+          if (epoch !== pollEpoch || !cameraDevices.has(did)) return;
+          const camState = cameraDevices.get(did);
+          const delay = await wakeCycle({ did, camState, api, cfg });
+          if (epoch === pollEpoch && cameraDevices.has(did)) {
+            const next = setTimeout(wakeCheck, delay);
+            next.unref();
+            cameraPollTimers.set(did, next);
+          }
+        };
+        // Establish the baseline: a camera that is already awake at startup
+        // has not just woken up, so it must not raise a motion event.
+        const camState = cameraDevices.get(did);
+        camState._lastWakeReachable = await probeReachable(camState.config.ipAddress);
+        const wakeInterval = batteryWakeIntervalMs(cfg, camState.config);
+        const timer = setTimeout(wakeCheck, wakeInterval);
+        timer.unref();
+        cameraPollTimers.set(did, timer);
+        log("debug", `${camConfig.name} is battery-powered: wake-on-event detection enabled (probe every ${wakeInterval} ms)`);
+        } else {
+          const timer = setTimeout(poll, pullInterval);
+          timer.unref();
+          cameraPollTimers.set(did, timer);
+        }
+      } catch (e) {
+        log(
+          "error",
+          `Failed to register camera ${camConfig.name}: ${e.message}`,
+        );
+      }
+    } else {
+      const camState = cameraDevices.get(did);
+      camState.config = camConfig;
+      // The client captured the config object when it was created; hand it the
+      // refreshed one so a camera registered before its address was known picks
+      // the address up on the next discovery cycle.
+      camState.client.config = camConfig;
+    }
+  }
+
+  const staleCameraIds = [...cameraDevices.keys()].filter((did) => !seen.has(did));
+  for (const did of staleCameraIds) {
+      if (cameraPollTimers.has(did)) {
+        clearTimeout(cameraPollTimers.get(did));
+        cameraPollTimers.delete(did);
+      }
+      stopLiveView(did);
+      if (doorbellTimers.has(did)) {
+        clearTimeout(doorbellTimers.get(did));
+        doorbellTimers.delete(did);
+      }
+      const wakeState = cameraDevices.get(did);
+      if (wakeState?._wakeMotionTimer) clearTimeout(wakeState._wakeMotionTimer);
+      snapshotCooldowns.delete(did);
+      cameraDevices.delete(did);
+      log("info", `Removed stale camera: ${did}`);
+  }
+}
+
+// Renders the plugin's own LAN discovery as app pick-list candidates
+// (`discover` in the schema). Returns { candidates: [{ ip, name }] }.
+async function discoverHubs(cfg) {
+  const subnet = cfg.cloud?.subnet || detectSubnet() || null;
+  const found = await discoverDevices(
+    (level, msg) => log(level, msg),
+    cfg.cloud?.discoveryTimeout || 4000,
+    subnet,
+  );
+  return found.map((d) => ({
+    ip: d.ip,
+    name: d.deviceName || d.deviceModel || d.mac || d.ip,
+  }));
+}
+
+// Connection test surfaced by the app's "Test connection" button
+// (`doimus.test_action`). Verifies the account credentials and, when a hub IP
+// is configured, that the hub answers on the LAN.
+async function testConfig(cfg) {
+  const email = cfg.hubs?.email;
+  const password = cfg.hubs?.password;
+  if (!email || !password) {
+    return { ok: false, message: "Set the account email and password first." };
+  }
+
+  let cloudList;
+  try {
+    const cloud = new TapoCloudClient((level, msg) => log(level, msg), email, password);
+    cloudList = await cloud.getDeviceList();
+  } catch (e) {
+    return { ok: false, message: `Account login failed: ${e.message}` };
+  }
+
+  let message = `Account OK — ${cloudList.length} device(s) in the account.`;
+  const hubIp = cfg.hubs?.devices?.[0];
+  if (hubIp) {
+    try {
+      const hub = new TapoConnect((level, msg) => log(level, msg), email, password, hubIp);
+      await hub.login();
+      message += ` Hub ${hubIp} reachable.`;
+    } catch (e) {
+      return { ok: false, message: `${message} But hub ${hubIp} did not answer: ${e.message}` };
+    }
+  }
+  return { ok: true, message };
+}
+
+module.exports = {
+  start(cfg, api) {
+    savedApi = api;
+    log = (level, msg) => api.log(level, `[TapoKasa] ${msg}`);
+    log("info", "Initializing Tapo/Kasa plugin...");
+
+    actionDisposer = api.onAction(async (action) => {
+      switch (action) {
+        case "testConfig":
+          return testConfig(cfg);
+        case "discoverHubs":
+          return { candidates: await discoverHubs(cfg) };
+        default:
+          throw new Error(`unknown action: ${action}`);
+      }
+    });
+
+    commandDisposer = api.onCommand(async (deviceId, key, value) => {
+      if (hubDevices.has(deviceId)) {
+        const state = hubDevices.get(deviceId);
+        const device = state.device;
+
+        try {
+          if (device.deviceType === "thermostat" && key === "target_temp") {
+            // setTempOn always writes frost_protection_on too, so pass the
+            // current state from the raw device: heating_state is a hub key,
+            // not a field the parsed device carries.
+            await state.tapoConnect.setTempOn(
+              value,
+              !state.device.frostProtectionOn,
+              device.uniqueId,
+            );
+            state.device.targetTemp = value;
+            api.updateDeviceState(deviceId, { target_temp: value });
+          } else if (
+            device.deviceType === "thermostat" &&
+            key === "heating_state"
+          ) {
+            await state.tapoConnect.setTempOn(
+              state.device.targetTemp,
+              value,
+              device.uniqueId,
+            );
+            state.device.frostProtectionOn = !value;
+            api.updateDeviceState(deviceId, { heating_state: value });
+          }
+        } catch (e) {
+          log(
+            "error",
+            `Failed to send command to hub device ${deviceId}: ${e.message}`,
+          );
+        }
+      } else if (cameraDevices.has(deviceId)) {
+        const camState = cameraDevices.get(deviceId);
+
+        try {
+          // ── Standard camera toggles ──────────────────────────────
+          if (key === "privacy_mode") {
+            // A camera that is asleep cannot take the change yet, so the
+            // intent is kept and pushed the next time it answers. The camera
+            // is the authority on its own lens state: the plugin only claims
+            // "masked" once the camera has confirmed it.
+            const wanted = !value;
+            camState._pendingLensMask = wanted;
+            try {
+              await camState.client.setStatus("eyes", wanted);
+              camState._pendingLensMask = null;
+              applyPrivacy(deviceId, camState, api, !!value);
+            } catch (e) {
+              log(
+                "warn",
+                `Camera ${camState.config.name} did not take the lens mask change (${e.message}); it will be applied when it answers`,
+              );
+            }
+          } else if (key === "alarm") {
+            await camState.client.setStatus("alarm", value);
+            api.updateDeviceState(deviceId, { alarm: value });
+          } else if (key === "notifications") {
+            await camState.client.setStatus("notifications", value);
+            api.updateDeviceState(deviceId, { notifications: value });
+          } else if (key === "motion_detection") {
+            await camState.client.setStatus("motionDetection", value);
+            api.updateDeviceState(deviceId, { motion_detection: value });
+          } else if (key === "led") {
+            await camState.client.setStatus("led", value);
+            api.updateDeviceState(deviceId, { led: value });
+          }
+          // ── Live view commands (p2p_start / p2p_stop) ──────────
+          else if (key === "p2p_start") {
+            startLiveView(deviceId, camState, api);
+          } else if (key === "p2p_stop") {
+            stopLiveView(deviceId);
+          }
+          // ── Live-view signalling relay (app + hub) ─────────────
+          // The app starts the relay with `{action:"relay_start"}` and stops it
+          // with `{event:"relay_stop"}`. The hub sends `{event:"stream_idle"}`
+          // when the last viewer of the MJPEG stream goes away — including a
+          // client that vanished without a graceful stop — so the relay (and the
+          // camera behind it) is torn down immediately. The legacy
+          // `{action:"start"|"stop"}` keys are still accepted.
+          else if (key === "webrtc" && value && typeof value === "object") {
+            if (value.action === "warmup") {
+              // ── Generic pre-warm hook (skill: "Optional pre-warm hook") ──
+              // A client may send `{action:"warmup"}` when playback is likely.
+              // For a battery camera this opens a throwaway P2P preview session —
+              // the same request that wakes the encoder for live view — holds it
+              // long enough for the encoder to spin up, then closes it. If the
+              // user taps play afterwards, the real session starts warm. No
+              // state is published, no ffmpeg is spawned, nothing visible happens.
+              // Debounced per camera; skipped while a live view runs or the lens
+              // is covered.
+              if (
+                camState.isBatteryPowered &&
+                !liveViewProcesses.has(deviceId) &&
+                camState.privacyOn !== true &&
+                !camState._warmingUp &&
+                Date.now() - (camState._lastWarmup || 0) > 120000
+              ) {
+                camState._warmingUp = true;
+                camState._lastWarmup = Date.now();
+                const warmConfig = camState.config;
+                (async () => {
+                  const warm = new TapoStreamClient(
+                    (level, msg) => log(level, msg),
+                    {
+                      ip: warmConfig.ipAddress,
+                      cloudPassword: warmConfig.password,
+                      username: warmConfig.username || "admin",
+                      deviceId: warmConfig.deviceId || null,
+                      quality: warmConfig.streamQuality || "HD",
+                    },
+                  );
+                  // Swallowed: a warmup must never surface — the later play
+                  // attempt reports its own errors.
+                  warm.on("error", () => {});
+                  warm.on("close", () => {});
+                  try {
+                    await warm.connect();
+                    log("debug", `${warmConfig.name}: warmup session open, holding for encoder spin-up`);
+                    await new Promise((r) => setTimeout(r, 5000));
+                  } catch (e) {
+                    log("debug", `${warmConfig.name}: warmup failed (${e.message})`);
+                  } finally {
+                    try {
+                      warm.close();
+                    } catch (_) {}
+                    camState._warmingUp = false;
+                  }
+                })().catch(() => {
+                  camState._warmingUp = false;
+                });
+              }
+            } else {
+              log(
+                "debug",
+                `Live-view signalling for ${camState.config.name}: action=${value.action ?? "?"} event=${value.event ?? "?"}`,
+              );
+              const isStart =
+                value.action === "relay_start" || value.action === "start";
+              const isStop =
+                value.event === "relay_stop" ||
+                value.action === "stop" ||
+                value.event === "disconnect" ||
+                value.event === "stream_idle";
+              if (isStart) {
+                // Battery cameras are not polled, so refresh status/battery while
+                // the stream wakes the camera anyway. Fire-and-forget so a slow
+                // read never delays the stream.
+                if (camState.isBatteryPowered) {
+                  refreshCameraState(deviceId, camState, api).catch(() => {});
+                }
+                startLiveView(deviceId, camState, api);
+              } else if (isStop) {
+                stopLiveView(deviceId);
+              }
+            }
+          }
+        } catch (e) {
+          log(
+            "error",
+            `Failed to send command to camera ${deviceId}: ${e.message}`,
+          );
+        }
+      }
+    });
+
+    const epoch = pollEpoch;
+
+    // One hub discovery at a time: the hubs take a single KLAP session, so two
+    // runs in flight (a restart while the first start is still connecting)
+    // invalidate each other and one of them fails.
+    const runHubDiscovery = async () => {
+      if (hubDiscoveryInFlight) {
+        // A run from the previous instance is still connecting; it aborts on
+        // the epoch bump, so hand the hubs to the poll loop rather than
+        // leaving this instance with no devices and no retry.
+        for (const ip of cfg.hubs?.devices || []) hubsNeedingDiscovery.add(ip);
+        return;
+      }
+      hubDiscoveryInFlight = true;
+      try {
+        await discoverHubDevices(cfg, api, epoch);
+      } catch (e) {
+        log("error", `Hub discovery error: ${e.message}`);
+      } finally {
+        hubDiscoveryInFlight = false;
+      }
+    };
+
+    runHubDiscovery();
+    discoverCameras(cfg, api).catch((e) =>
+      log("error", `Camera discovery error: ${e.message}`),
+    );
+
+    const pollInterval = (cfg.hubs?.pollInterval || 60) * 1000;
+    const offlinePollInterval = pollInterval * 3;
+    let hubPolling = false;
+    const pollHubs = async () => {
+      if (hubPolling || epoch !== pollEpoch) return;
+      hubPolling = true;
+      let online = true;
+      try {
+        // A hub whose login failed at start (or lost it since) has no devices
+        // registered, so polling has nothing to read: retry discovery here
+        // instead, at the poll cadence.
+        if (hubsNeedingDiscovery.size) await runHubDiscovery();
+        online = await pollHubDevices(cfg, api);
+      } catch (e) {
+        online = false;
+        log("error", `Hub poll error: ${e.message}`);
+      }
+      hubPolling = false;
+      if (epoch !== pollEpoch) return;
+      hubPollTimer = setTimeout(
+        pollHubs,
+        online ? pollInterval : offlinePollInterval,
+      );
+      hubPollTimer.unref();
+    };
+    hubPollTimer = setTimeout(pollHubs, pollInterval);
+    hubPollTimer.unref();
+
+    // Periodic camera re-discovery: sleeping battery cameras and cameras
+    // that failed to register at startup get retried, and newly added
+    // cameras are picked up without a plugin restart.
+    const discoveryInterval = (cfg.cloud?.discoveryInterval ?? 900000);
+    if (discoveryInterval > 0) {
+      cameraDiscoveryTimer = setInterval(
+        () =>
+          discoverCameras(cfg, api).catch((e) =>
+            log("error", `Camera re-discovery error: ${e.message}`),
+          ),
+        discoveryInterval,
+      );
+      cameraDiscoveryTimer.unref();
+    }
+  },
+
+  stop() {
+    pollEpoch += 1;
+
+    if (actionDisposer) {
+      actionDisposer();
+      actionDisposer = null;
+    }
+    if (commandDisposer) {
+      commandDisposer();
+      commandDisposer = null;
+    }
+
+    if (hubPollTimer) clearTimeout(hubPollTimer);
+    hubPollTimer = null;
+
+    if (cameraDiscoveryTimer) clearInterval(cameraDiscoveryTimer);
+    cameraDiscoveryTimer = null;
+
+    for (const [, timer] of cameraPollTimers) {
+      clearTimeout(timer);
+    }
+    cameraPollTimers.clear();
+
+    for (const [did] of liveViewProcesses) {
+      stopLiveView(did);
+    }
+    liveViewProcesses.clear();
+    for (const [did, timeout] of doorbellTimers) {
+      clearTimeout(timeout);
+    }
+    doorbellTimers.clear();
+    for (const [, state] of cameraDevices) {
+      if (state?._wakeMotionTimer) clearTimeout(state._wakeMotionTimer);
+    }
+    snapshotCooldowns.clear();
+    hubReconnectCooldowns.clear();
+    hubsNeedingDiscovery.clear();
+
+    hubDevices.clear();
+    cameraDevices.clear();
+  },
+  setConfig(cfg) {
+    this.stop();
+    this.start(cfg, savedApi);
+  },
+  // Hooks for the test suite. The wake loop is the part worth pinning down:
+  // it is the only traffic a battery camera ever sees, and whether it runs
+  // at all depends on the privacy state the plugin keeps.
+  __test: {
+    wakeCycle,
+    refreshCameraState,
+    cameraUpdates,
+    captureAndStoreSnapshot,
+    probeReachable,
+    ffmpegBinary,
+    resolvePrivacyFromStatus,
+    batteryWakeIntervalMs,
+    applyPrivacy,
+    pushPendingLensMask,
+    setLog: (fn) => {
+      log = fn;
+    },
+    setCamera: (did, camState) => {
+      if (camState === undefined) cameraDevices.delete(did);
+      else cameraDevices.set(did, camState);
+    },
+    setHubDevice: (did, hubState) => {
+      if (hubState === undefined) hubDevices.delete(did);
+      else hubDevices.set(did, hubState);
+    },
+  },
+};

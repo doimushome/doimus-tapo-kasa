@@ -1,0 +1,28 @@
+{
+  "name": "doimus-tapo-kasa",
+  "version": "0.1.0",
+  "description": "Doimus plugin for TP-Link Tapo/Kasa hubs (KH100/H100) with sensors and Tapo WiFi cameras",
+  "license": "Apache-2.0",
+  "author": "Matteo Crippa",
+  "main": "index.js",
+  "doimus": {
+    "type": "native",
+    "permissions": [
+      "camera"
+    ],
+    "test_action": "testConfig"
+  },
+  "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "^1.1.0",
+    "onvif": "^0.8.3"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/doimushome/doimus-tapo-kasa.git"
+  },
+  "bugs": "https://github.com/doimushome/doimus-tapo-kasa/issues",
+  "homepage": "https://github.com/doimushome/doimus-tapo-kasa#readme"
+}
