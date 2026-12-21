@@ -41,6 +41,15 @@ function makeCamState(overrides = {}) {
     client: {
       batteryCalls: 0,
       statusCalls: 0,
+      detectionCalls: 0,
+      detectionEvents: [{ start_time: 1 }],
+      async getClockSeconds() {
+        return Math.floor(Date.now() / 1000);
+      },
+      async searchDetectionList() {
+        this.detectionCalls += 1;
+        return this.detectionEvents;
+      },
       async getBatteryInfo() {
         this.batteryCalls += 1;
         return { percent: 77, low: false };
@@ -127,6 +136,47 @@ test("a camera that wakes up publishes motion once and reads its battery", async
   const motions = api.published.filter((p) => p.motion === true);
   assert.equal(motions.length, 1, "a wake-up publishes motion exactly once");
   assert.equal(camState.client.batteryCalls, 1, "the awake camera is asked for its battery");
+});
+
+test("a wake with no recorded detection publishes no motion", async (t) => {
+  const probe = fakeNet(true);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: false });
+  camState.client.detectionEvents = [];
+  t.after(() => unrefPulse(camState));
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+  await flush();
+
+  // The probe itself can wake a sleeping battery camera; that is not motion.
+  assert.equal(camState.client.detectionCalls, 1, "the awake camera is asked for its detections");
+  assert.equal(
+    api.published.filter((p) => p.motion === true).length,
+    0,
+    "a wake with no camera-recorded detection must not report motion",
+  );
+  assert.equal(camState.client.batteryCalls, 1, "the state refresh still runs");
+});
+
+test("a wake whose detection check fails does not report motion", async (t) => {
+  const probe = fakeNet(true);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: false });
+  camState.client.searchDetectionList = async () => {
+    throw new Error("searchDetectionList failed (-71105)");
+  };
+  t.after(() => unrefPulse(camState));
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+  await flush();
+
+  assert.equal(
+    api.published.filter((p) => p.motion === true).length,
+    0,
+    "an unverifiable wake stays silent",
+  );
 });
 
 test("the battery level read on a wake reaches the app", async (t) => {

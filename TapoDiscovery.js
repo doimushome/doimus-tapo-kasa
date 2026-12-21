@@ -53,9 +53,13 @@ function buildQuery() {
 // networking on a Pi). Inside containers (e.g. Docker Desktop for Mac) the
 // broadcast never leaves the bridge, so `discoverDevices` also accepts a
 // `subnet` (e.g. "192.168.1.0/24") to unicast-probe every host instead.
-async function discoverDevices(log, timeoutMs = 4000, subnet = null) {
+//
+// Known camera addresses can be passed in `skipIps`: a sleeping battery camera
+// stays WiFi-associated in power save, so a unicast discovery datagram
+// delivered to its IP wakes it for no benefit.
+async function discoverDevices(log, timeoutMs = 4000, subnet = null, skipIps = null) {
   if (subnet) {
-    return sweepDiscover(log, subnet, timeoutMs);
+    return sweepDiscover(log, subnet, timeoutMs, skipIps);
   }
   return broadcastDiscover(log, timeoutMs);
 }
@@ -103,12 +107,13 @@ function broadcastDiscover(log, timeoutMs) {
 
 // Unicast probe of every host in `subnet` on ports 20002/20004. Used where
 // broadcast cannot reach the LAN (Docker/macOS).
-function sweepDiscover(log, subnet, timeoutMs) {
+function sweepDiscover(log, subnet, timeoutMs, skipIps) {
   const ips = expandSubnet(subnet);
   if (!ips.length) {
     log?.("warn", `TDP: invalid subnet "${subnet}", falling back to broadcast`);
     return broadcastDiscover(log, timeoutMs);
   }
+  const skip = new Set(skipIps || []);
 
   const socket = dgram.createSocket({ type: "udp4", reuseAddr: true });
   const devices = new Map();
@@ -149,6 +154,7 @@ function sweepDiscover(log, subnet, timeoutMs) {
       // sweep has settled (timeout or socket error).
       const targets = [];
       for (const ip of ips) {
+        if (skip.has(ip)) continue;
         for (const port of TDP_PORTS) targets.push([ip, port]);
       }
       const CHUNK_SIZE = 64;

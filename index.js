@@ -41,6 +41,23 @@ function saveCameraCache(cache) {
   }
 }
 
+// Camera addresses the periodic TDP sweep must not probe: a sleeping battery
+// camera keeps its WiFi association in power save, so a unicast datagram
+// delivered to it wakes it for no benefit.
+function knownCameraIps(cfg) {
+  const ips = new Set();
+  for (const entry of Object.values(loadCameraCache())) {
+    if (entry?.ipAddress) ips.add(entry.ipAddress);
+  }
+  for (const cam of cfg?.cameras || []) {
+    if (cam?.ipAddress) ips.add(cam.ipAddress);
+  }
+  for (const [, camState] of cameraDevices) {
+    if (camState?.config?.ipAddress) ips.add(camState.config.ipAddress);
+  }
+  return ips;
+}
+
 // The shape of a camera config, wherever it comes from (the cloud account
 // list, the address cache or the app's own config).
 function cameraConfig({
@@ -1124,6 +1141,11 @@ const MASKED_RECHECK_INTERVAL_MS = 10 * 60 * 1000;
 // How long a motion pulse lasts before the plugin clears it again.
 const WAKE_MOTION_PULSE_MS = 60 * 1000;
 
+// A wake edge has to be corroborated by the camera's own detection record.
+// The search window is capped so a long quiet stretch cannot ask the camera
+// for a huge playback range.
+const WAKE_DETECTION_LOOKBACK_MS = 5 * 60 * 1000;
+
 // The privacy state of the cameras, kept across plugin restarts.
 //
 // A battery camera that is asleep cannot be asked whether its lens is
@@ -1200,10 +1222,13 @@ function applyPrivacy(did, camState, api, privacyOn) {
     }
     api.updateDeviceState(did, { motion: false });
     camState._lastMaskedCheck = Date.now();
+    camState._lastDetectionCheckAt = Date.now();
     log("debug", `${camState.config.name}: lens covered — the wake probe is paused`);
   } else {
-    // Unmasked: the first probe afterwards is a baseline, not a wake-up.
+    // Unmasked: the first probe afterwards is a baseline, not a wake-up, and
+    // only detections recorded from now on count.
     camState._needsBaseline = true;
+    camState._lastDetectionCheckAt = Date.now();
     log("debug", `${camState.config.name}: lens open — the wake probe resumes`);
   }
 }
@@ -1230,6 +1255,33 @@ function pushPendingLensMask(camState) {
         `Pending lens mask change still not applied for ${camState.config.name}: ${e.message}`,
       );
     });
+}
+
+// Whether the camera recorded a detection since the previous check.
+//
+// A reachability edge is not motion on its own: battery cameras keep their
+// WiFi association in power save, so a unicast packet delivered to them (our
+// own 60s probe, the discovery sweep) can be what woke the camera. The
+// camera's detection list is the authority on whether anything was seen.
+async function recordedDetectionSinceLastCheck(camState) {
+  const nowMs = Date.now();
+  const sinceMs = Math.max(
+    camState._lastDetectionCheckAt || nowMs - WAKE_DETECTION_LOOKBACK_MS,
+    nowMs - WAKE_DETECTION_LOOKBACK_MS,
+  );
+  try {
+    let offsetSec = 0;
+    const clockSec = await camState.client.getClockSeconds();
+    if (clockSec != null) offsetSec = Math.floor(nowMs / 1000) - clockSec;
+    const startSec = Math.floor(sinceMs / 1000) + offsetSec;
+    const endSec = Math.floor(nowMs / 1000) + 60 + offsetSec;
+    const events = await camState.client.searchDetectionList(startSec, endSec);
+    camState._lastDetectionCheckAt = nowMs;
+    return Array.isArray(events) && events.length > 0;
+  } catch (e) {
+    log("debug", `${camState.config.name}: detection check failed: ${e.message}`);
+    return false;
+  }
 }
 
 // One wake-detection cycle for a battery camera.
@@ -1296,16 +1348,26 @@ async function wakeCycle({ did, camState, api, cfg }) {
 
   const wakeEdge = prev !== true;
   if (reachable && wakeEdge && !liveViewProcesses.has(did)) {
-    // The camera just woke (PIR motion): report motion and read the state it
-    // is already awake to answer. Battery cameras have no poll loop, so this
-    // is the only chance to refresh toggles that changed in the Tapo app.
-    if (camState._wakeMotionTimer) clearTimeout(camState._wakeMotionTimer);
-    api.updateDeviceState(did, { motion: true });
-    camState._wakeMotionTimer = setTimeout(() => {
-      if (cameraDevices.has(did)) api.updateDeviceState(did, { motion: false });
-      camState._wakeMotionTimer = null;
-    }, WAKE_MOTION_PULSE_MS);
+    // The camera just answered, so read the state it is already awake to
+    // report. Battery cameras have no poll loop, so this is the only chance to
+    // refresh toggles that changed in the Tapo app.
     refreshCameraState(did, camState, api, { force: true });
+    // Only a camera-recorded detection is motion. A bare reachability edge can
+    // be the probe itself waking the camera.
+    const detected = await recordedDetectionSinceLastCheck(camState);
+    if (detected && camState.privacyOn !== true) {
+      if (camState._wakeMotionTimer) clearTimeout(camState._wakeMotionTimer);
+      api.updateDeviceState(did, { motion: true });
+      camState._wakeMotionTimer = setTimeout(() => {
+        if (cameraDevices.has(did)) api.updateDeviceState(did, { motion: false });
+        camState._wakeMotionTimer = null;
+      }, WAKE_MOTION_PULSE_MS);
+    } else if (!detected) {
+      log(
+        "debug",
+        `${camState.config.name}: wake with no recorded detection — not reporting motion`,
+      );
+    }
   } else if (!reachable) {
     // Went to sleep: clear pending reset and mark idle.
     if (camState._wakeMotionTimer) {
@@ -1458,10 +1520,14 @@ async function discoverCamerasFromCloud(cfg) {
     cfg.cloud?.subnet ||
     detectSubnet() ||
     null;
+  // Known cameras are left out of the TDP sweep (see knownCameraIps).
+  const cache = loadCameraCache();
+  const skipIps = knownCameraIps(cfg);
   const tdpDevices = await discoverDevices(
     (level, msg) => log(level, msg),
     cfg.cloud?.discoveryTimeout || 4000,
     subnet,
+    skipIps,
   );
   const byMac = new Map(
     tdpDevices.map((d) => [d.mac.replace(/[:-]/g, "").toLowerCase(), d]),
@@ -1476,7 +1542,6 @@ async function discoverCamerasFromCloud(cfg) {
   const localOnly = cfg.cloud?.localOnly !== false;
 
   const configs = new Map();
-  const cache = loadCameraCache();
   let fromCache = 0;
   let offline = 0;
   let offLan = 0;
@@ -1726,6 +1791,7 @@ async function discoverCameras(cfg, api) {
           privacyOn: probe.reachable
             ? resolvePrivacyFromStatus(status)
             : (loadPrivacyState()[did]?.privacyOn ?? null),
+          _lastDetectionCheckAt: Date.now(),
         });
         // The camera answered, so its own answer is the truth: keep it for
         // the next start, when it may be asleep and cannot be asked.
@@ -1931,6 +1997,7 @@ async function discoverHubs(cfg) {
     (level, msg) => log(level, msg),
     cfg.cloud?.discoveryTimeout || 4000,
     subnet,
+    knownCameraIps(cfg),
   );
   return found.map((d) => ({
     ip: d.ip,

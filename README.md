@@ -27,7 +27,7 @@ Advanced settings cover polling intervals, manual camera entries, RTSP credentia
 - **Sensors** (via hub): temperature, humidity, contact, leak, motion, battery low.
 - **Cameras**: live view, motion, privacy mode, alarm, notifications, motion detection, status LED, battery level. Doorbells also expose a press event.
 
-Battery cameras sleep between events. Their battery level is read whenever they wake; the last image stays on the card so you can recognise the camera at a glance.
+Battery cameras sleep between events. Their battery level is read whenever they wake; the last image stays on the card so you can recognise the camera at a glance. A wake-up is reported as motion only when the camera recorded a detection — a reachability probe waking the camera is not motion.
 
 ### Battery camera live view
 
