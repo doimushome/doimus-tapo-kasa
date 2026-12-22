@@ -98,7 +98,25 @@
         "default": 60000,
         "minimum": 10000,
         "maximum": 600000,
-        "description": "How often (in milliseconds) a sleeping battery camera is checked for activity. Lower = faster alerts but more battery drain. Default 60000 = every minute.",
+        "description": "How often (in milliseconds) an active or recently awake battery camera is checked for activity. Lower = faster alerts but more battery drain. Default 60000 = every minute.",
+        "advanced": true
+      },
+      "batterySleepInterval": {
+        "title": "Sleeping battery camera check interval",
+        "type": "integer",
+        "default": 600000,
+        "minimum": 60000,
+        "maximum": 3600000,
+        "description": "Once a battery camera keeps staying asleep, the check interval backs off from the battery camera check interval up to this ceiling. Default 600000 = every 10 minutes. Higher = less battery use, longer motion alert delay.",
+        "advanced": true
+      },
+      "batterySaverPercent": {
+        "title": "Battery saver threshold (%)",
+        "type": "integer",
+        "default": 20,
+        "minimum": 0,
+        "maximum": 100,
+        "description": "At or below this battery percentage, background checks always use the sleeping interval to protect the battery. 0 disables the saver.",
         "advanced": true
       },
       "notifications": {
@@ -204,6 +222,13 @@
               "default": 0,
               "advanced": true,
               "description": "Overrides the global battery wake probe interval for this camera. 0 = use the global value."
+            },
+            "batterySleepInterval": {
+              "title": "Battery sleep probe interval (ms)",
+              "type": "integer",
+              "default": 0,
+              "advanced": true,
+              "description": "Overrides the global sleeping-camera check interval for this camera. 0 = use the global value."
             },
             "snapshotOnMotion": {
               "title": "Snapshot on motion",

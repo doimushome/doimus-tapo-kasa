@@ -16,6 +16,8 @@ const {
   cameraUpdates,
   resolvePrivacyFromStatus,
   batteryWakeIntervalMs,
+  batterySleepIntervalMs,
+  batterySaverActive,
   applyPrivacy,
 } = plugin.__test;
 
@@ -32,6 +34,7 @@ function makeCamState(overrides = {}) {
       ipAddress: IP,
       batteryPowered: true,
       disableBatteryReporting: false,
+      wakeWindowMs: 0,
     },
     status: { eyes: true },
     isBatteryPowered: true,
@@ -118,7 +121,7 @@ test("a masked camera is not probed at all", async (t) => {
   const delay = await wakeCycle({ did: DID, camState, api, cfg: {} });
 
   assert.equal(probe.calls.length, 0, "a masked camera must not be contacted");
-  assert.equal(delay, 60000, "the loop is re-armed");
+  assert.ok(delay >= 60000, "the loop sleeps until the next rare re-check");
   assert.deepEqual(api.published, [], "a masked camera publishes nothing");
 });
 
@@ -343,6 +346,138 @@ test("the wake interval comes from the camera, then the global value, then the d
   );
   assert.equal(batteryWakeIntervalMs({ batteryWakeInterval: 45000 }, {}), 45000);
   assert.equal(batteryWakeIntervalMs({}, {}), 60000, "the default is one probe a minute");
+});
+
+test("a camera that keeps sleeping backs off to the sleeping interval and resets on a wake", async (t) => {
+  const original = net.createConnection;
+  let reachable = false;
+  net.createConnection = () => {
+    const handlers = {};
+    return {
+      on(event, handler) {
+        handlers[event] = handler;
+        const fired = event === "connect" ? reachable : !reachable;
+        if (fired) setImmediate(() => handler());
+        return this;
+      },
+      destroy() {},
+    };
+  };
+  t.after(() => {
+    net.createConnection = original;
+  });
+
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: false });
+  camState.client.detectionEvents = [];
+  t.after(() => unrefPulse(camState));
+
+  const delays = [];
+  for (let i = 0; i < 5; i++) {
+    delays.push(await wakeCycle({ did: DID, camState, api, cfg: {} }));
+  }
+  assert.deepEqual(delays, [120000, 240000, 480000, 600000, 600000]);
+
+  reachable = true;
+  assert.equal(
+    await wakeCycle({ did: DID, camState, api, cfg: {} }),
+    600000,
+    "a check with nothing recorded stays on the slow cadence",
+  );
+
+  camState.client.detectionEvents = [{ start_time: 999, alarm_type: 2 }];
+  assert.equal(
+    await wakeCycle({ did: DID, camState, api, cfg: {} }),
+    60000,
+    "a fresh detection resets the cadence to fast",
+  );
+  assert.equal(camState._quietChecks, 0);
+
+  reachable = false;
+  assert.equal(
+    await wakeCycle({ did: DID, camState, api, cfg: {} }),
+    120000,
+    "the backoff restarts from the fast interval",
+  );
+});
+
+test("the asleep ceiling is configurable and inherits per camera, then global", () => {
+  assert.equal(batterySleepIntervalMs({}, {}), 600000);
+  assert.equal(batterySleepIntervalMs({ batterySleepInterval: 300000 }, {}), 300000);
+  assert.equal(
+    batterySleepIntervalMs(
+      { batterySleepInterval: 300000 },
+      { batterySleepInterval: 120000 },
+    ),
+    120000,
+    "a per-camera value wins",
+  );
+  assert.equal(
+    batterySleepIntervalMs({ batterySleepInterval: 300000 }, { batterySleepInterval: 0 }),
+    300000,
+    "0 on the camera inherits the global value",
+  );
+});
+
+test("the battery saver uses the sleeping interval below its threshold", async (t) => {
+  const probe = fakeNet(false);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: false, _batteryPercent: 15 });
+  camState.client.detectionEvents = [];
+  t.after(() => unrefPulse(camState));
+
+  assert.equal(batterySaverActive(camState, { batterySaverPercent: 20 }), true);
+  assert.equal(batterySaverActive(camState, { batterySaverPercent: 10 }), false);
+  assert.equal(batterySaverActive(camState, { batterySaverPercent: 0 }), false);
+
+  assert.equal(
+    await wakeCycle({ did: DID, camState, api, cfg: { batterySaverPercent: 20 } }),
+    600000,
+    "background checks stay on the sleeping cadence",
+  );
+});
+
+test("a long asleep gap is covered by the detection lookback", async (t) => {
+  const probe = fakeNet(true);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: false });
+  t.after(() => unrefPulse(camState));
+  const lastCheck = Date.now() - 2 * 60 * 60 * 1000;
+  camState._lastDetectionCheckAt = lastCheck;
+  let seenStart = null;
+  camState.client.searchDetectionList = async (start) => {
+    seenStart = start;
+    return [];
+  };
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+
+  assert.ok(seenStart <= Math.floor((lastCheck - 300000) / 1000) + 2, "the window reaches back to the last check");
+  assert.ok(seenStart < Math.floor((Date.now() - 60 * 60 * 1000) / 1000), "not clamped to five minutes");
+});
+
+test("a repeated awake probe still checks for detections and de-duplicates them", async (t) => {
+  const probe = fakeNet(true);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: true });
+  t.after(() => unrefPulse(camState));
+  camState.client.detectionEvents = [{ start_time: 12345, alarm_type: 2 }];
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+  await flush();
+  assert.equal(api.published.filter((p) => p.motion === true).length, 1);
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+  await flush();
+  assert.equal(camState.client.detectionCalls, 2, "already-awake probes keep checking");
+  assert.equal(
+    api.published.filter((p) => p.motion === true).length,
+    1,
+    "the same detection is not announced twice",
+  );
 });
 
 test("a lens mask the camera did not take is pushed the next time it answers", async () => {

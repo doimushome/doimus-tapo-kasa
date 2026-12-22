@@ -1087,6 +1087,7 @@ async function refreshCameraState(did, camState, api, { force = false } = {}) {
   try {
     const status = await camState.client.getStatus();
     camState.status = status;
+    camState._lastAwakeAt = Date.now();
 
     // The camera just answered, so it is the authority on its own lens state:
     // keep the plugin's copy in step with what the app shows, and deliver a
@@ -1100,7 +1101,10 @@ async function refreshCameraState(did, camState, api, { force = false } = {}) {
       const batteryInfo = await camState.client
         .getBatteryInfo()
         .catch(() => null);
-      if (batteryInfo?.percent != null) updates.battery = batteryInfo.percent;
+      if (batteryInfo?.percent != null) {
+        updates.battery = batteryInfo.percent;
+        camState._batteryPercent = batteryInfo.percent;
+      }
       if (batteryInfo?.low != null) updates.battery_low = batteryInfo.low;
     }
 
@@ -1113,17 +1117,38 @@ async function refreshCameraState(did, camState, api, { force = false } = {}) {
 
 // TCP reachability probe of a camera's control port. Never throws: a camera
 // that does not answer — or that has no address yet — is simply unreachable.
-function probeReachable(ip) {
+function probeReachable(ip, timeoutMs = 2000) {
   if (!ip) return Promise.resolve(false);
   return new Promise((resolve) => {
     const socket = require("net").createConnection({ host: ip, port: 443 });
-    const timer = setTimeout(() => { try { socket.destroy(); } catch (_) {} resolve(false); }, 2000);
+    const timer = setTimeout(() => { try { socket.destroy(); } catch (_) {} resolve(false); }, timeoutMs);
     socket.on("connect", () => { clearTimeout(timer); try { socket.destroy(); } catch (_) {} resolve(true); });
     socket.on("error", () => { clearTimeout(timer); resolve(false); });
   });
 }
 
-// How often a battery camera is checked for a wake-up.
+// Wait for a battery camera's control port to answer after it is woken.
+//
+// A sleeping battery camera's WiFi radio wakes on the first packet, but its
+// TCP stack answers only a few seconds later (~7s measured on a C410). A
+// single short connect gives up just before the camera is ready, so the packet
+// wakes the camera and learns nothing. Polling over a short window turns that
+// one wake into a reliable check: presence, battery and detections are read in
+// the same wake cycle.
+const WAKE_CONNECT_WINDOW_MS = 15 * 1000;
+const WAKE_RETRY_INTERVAL_MS = 1000;
+
+async function wakeCamera(ip, windowMs) {
+  const parsed = Number(windowMs);
+  const deadline = Date.now() + (Number.isFinite(parsed) && parsed >= 0 ? parsed : WAKE_CONNECT_WINDOW_MS);
+  for (;;) {
+    if (await probeReachable(ip)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, WAKE_RETRY_INTERVAL_MS));
+  }
+}
+
+// How often an active or recently-woken battery camera is checked.
 //
 // A battery camera has no event channel, so reachability *is* its motion
 // signal: the shorter this interval, the sooner a wake-up is seen — and the
@@ -1132,19 +1157,36 @@ function probeReachable(ip) {
 // this default.
 const DEFAULT_BATTERY_WAKE_INTERVAL_MS = 60 * 1000;
 
-// A masked camera is not probed at all — but the plugin has to be able to
+// While a battery camera keeps answering "asleep", the probe interval doubles
+// on each miss up to this ceiling. A quiet night therefore settles at a
+// handful of probes per hour instead of one a minute, while a camera that
+// just woke (or was interacted with) is back on the fast cadence immediately.
+// Any packet wakes a sleeping battery camera's WiFi radio, so this is the
+// main lever on overnight battery life.
+const DEFAULT_BATTERY_SLEEP_INTERVAL_MS = 10 * 60 * 1000;
+
+// At or below this battery percentage, background checks use the sleeping
+// interval even when the camera answered recently. 0 disables the saver.
+const DEFAULT_BATTERY_SAVER_PERCENT = 20;
+
+// A masked camera is not checked at all — but the plugin has to be able to
 // notice that the mask was lifted somewhere else (the Tapo app), so a masked
-// camera is re-checked this rarely: long enough to be irrelevant for the
-// battery, short enough that a stale mask does not last.
-const MASKED_RECHECK_INTERVAL_MS = 10 * 60 * 1000;
+// camera is re-checked this rarely. Every check wakes a sleeping battery
+// camera for ~16s, so even a rare re-check adds up across masked cameras; an
+// app command or live view refreshes the mask state immediately.
+const MASKED_RECHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
 
 // How long a motion pulse lasts before the plugin clears it again.
 const WAKE_MOTION_PULSE_MS = 60 * 1000;
 
 // A wake edge has to be corroborated by the camera's own detection record.
-// The search window is capped so a long quiet stretch cannot ask the camera
-// for a huge playback range.
+// The lookback starts at the previous check, so a slow probe cadence never
+// drops an event; after long quiet stretches it is capped so the playback
+// query stays bounded. A small overlap tolerates a clip that lands in the
+// camera's index a few seconds late (duplicates are filtered by key).
 const WAKE_DETECTION_LOOKBACK_MS = 5 * 60 * 1000;
+const WAKE_DETECTION_OVERLAP_MS = 5 * 60 * 1000;
+const MAX_WAKE_DETECTION_LOOKBACK_MS = 24 * 60 * 60 * 1000;
 
 // The privacy state of the cameras, kept across plugin restarts.
 //
@@ -1202,6 +1244,39 @@ function batteryWakeIntervalMs(cfg, camConfig) {
   return DEFAULT_BATTERY_WAKE_INTERVAL_MS;
 }
 
+// The ceiling the probe interval backs off to while the camera stays asleep.
+// Same inheritance order as the wake interval.
+function batterySleepIntervalMs(cfg, camConfig) {
+  const perCamera = Number(camConfig?.batterySleepInterval) || 0;
+  if (perCamera > 0) return perCamera;
+  const global = Number(cfg?.batterySleepInterval) || 0;
+  if (global > 0) return global;
+  return DEFAULT_BATTERY_SLEEP_INTERVAL_MS;
+}
+
+function batterySaverPercent(cfg) {
+  const raw = cfg?.batterySaverPercent;
+  if (raw === undefined || raw === null || raw === "") {
+    return DEFAULT_BATTERY_SAVER_PERCENT;
+  }
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_BATTERY_SAVER_PERCENT;
+}
+
+// True when the last read battery level is at or below the saver threshold.
+// Unknown level never triggers the saver.
+function batterySaverActive(camState, cfg) {
+  const threshold = batterySaverPercent(cfg);
+  if (threshold <= 0) return false;
+  const level = camState?._batteryPercent;
+  return typeof level === "number" && level <= threshold;
+}
+
+// Any sign of life puts a battery camera back on the fast probe cadence.
+function resetWakeBackoff(camState) {
+  camState._quietChecks = 0;
+}
+
 // The one place the plugin's privacy state changes, so the camera, the
 // persisted record, the published state and the probe decision cannot drift
 // apart. `null` means unknown and changes nothing.
@@ -1228,6 +1303,7 @@ function applyPrivacy(did, camState, api, privacyOn) {
     // Unmasked: the first probe afterwards is a baseline, not a wake-up, and
     // only detections recorded from now on count.
     camState._needsBaseline = true;
+    resetWakeBackoff(camState);
     camState._lastDetectionCheckAt = Date.now();
     log("debug", `${camState.config.name}: lens open — the wake probe resumes`);
   }
@@ -1257,18 +1333,43 @@ function pushPendingLensMask(camState) {
     });
 }
 
+// Identity of one recorded detection, for de-duplicating an overlapping
+// lookback window. The camera identifies detections by start time + type.
+function detectionKey(event) {
+  if (event && typeof event === "object") {
+    const start = event.start_time ?? event.startTime ?? event.begin_time;
+    if (start != null) {
+      const kind = event.alarm_type ?? event.event_type ?? event.events_1 ?? "";
+      return `${start}:${kind}`;
+    }
+    try {
+      return JSON.stringify(event);
+    } catch (_) {
+      return String(event);
+    }
+  }
+  return String(event);
+}
+
 // Whether the camera recorded a detection since the previous check.
 //
 // A reachability edge is not motion on its own: battery cameras keep their
 // WiFi association in power save, so a unicast packet delivered to them (our
-// own 60s probe, the discovery sweep) can be what woke the camera. The
-// camera's detection list is the authority on whether anything was seen.
+// own probe, the discovery sweep) can be what woke the camera. The camera's
+// detection list is the authority on whether anything was seen.
+//
+// The window starts at the previous check, not at a fixed five minutes ago:
+// with a slow asleep cadence the camera may be quiet for hours, and a
+// detection recorded while it was briefly awake must still be reported when
+// it is next caught. An overlap tolerates clips indexed a little late;
+// already-seen detections are filtered by key.
 async function recordedDetectionSinceLastCheck(camState) {
   const nowMs = Date.now();
-  const sinceMs = Math.max(
+  const floorMs = Math.max(
     camState._lastDetectionCheckAt || nowMs - WAKE_DETECTION_LOOKBACK_MS,
-    nowMs - WAKE_DETECTION_LOOKBACK_MS,
+    nowMs - MAX_WAKE_DETECTION_LOOKBACK_MS,
   );
+  const sinceMs = Math.max(0, floorMs - WAKE_DETECTION_OVERLAP_MS);
   try {
     let offsetSec = 0;
     const clockSec = await camState.client.getClockSeconds();
@@ -1277,40 +1378,80 @@ async function recordedDetectionSinceLastCheck(camState) {
     const endSec = Math.floor(nowMs / 1000) + 60 + offsetSec;
     const events = await camState.client.searchDetectionList(startSec, endSec);
     camState._lastDetectionCheckAt = nowMs;
-    return Array.isArray(events) && events.length > 0;
+    if (!Array.isArray(events) || events.length === 0) return false;
+
+    const seen = (camState._seenDetections ||= new Map());
+    const cutoff = nowMs - MAX_WAKE_DETECTION_LOOKBACK_MS * 2;
+    for (const [key, at] of seen) {
+      if (at < cutoff) seen.delete(key);
+    }
+    let fresh = false;
+    for (const event of events) {
+      const key = detectionKey(event);
+      if (seen.has(key)) continue;
+      seen.set(key, nowMs);
+      fresh = true;
+    }
+    return fresh;
   } catch (e) {
     log("debug", `${camState.config.name}: detection check failed: ${e.message}`);
     return false;
   }
 }
 
+// Put a battery camera back on the fast cadence right now. A user action
+// (privacy toggle, a command, unmasking) must not wait out a long sleep
+// backoff before the plugin notices the camera answer.
+function nudgeBatteryProbe(did, delayMs = 1000) {
+  const camState = cameraDevices.get(did);
+  if (!camState || !camState.isBatteryPowered) return;
+  resetWakeBackoff(camState);
+  if (typeof camState._wakeCheck !== "function") return;
+  if (cameraPollTimers.has(did)) {
+    clearTimeout(cameraPollTimers.get(did));
+    cameraPollTimers.delete(did);
+  }
+  const timer = setTimeout(() => camState._wakeCheck(), delayMs);
+  timer.unref();
+  cameraPollTimers.set(did, timer);
+}
+
 // One wake-detection cycle for a battery camera.
 //
-// A battery camera is asleep (its address does not answer) until its PIR
-// sensor wakes it, so reachability is the only local motion signal it has.
-// The probe is one TCP connect and no API call, so it is the cheapest
-// interaction available — but it is still the only traffic a sleeping camera
-// ever sees. A camera whose lens is covered is not probed at all: the hub
-// suppresses its motion push anyway, so the probe would buy nothing.
+// A battery camera has no event channel. Every packet delivered to its
+// sleeping WiFi radio wakes it for ~16s (measured on a C410), so checking it
+// every minute keeps it awake ~16 minutes per hour and is what drains the
+// battery. Each cycle here therefore waits for the camera to actually answer
+// and reads its detection list + state + battery in that same wake, and the
+// interval backs off while nothing happens so a quiet night settles at a few
+// wakes per hour. A masked camera is not checked at all: the hub suppresses
+// its motion push anyway, so only a rare re-check keeps the mask state honest.
 //
 // Returns the delay before the next cycle.
 async function wakeCycle({ did, camState, api, cfg }) {
-  const interval = batteryWakeIntervalMs(cfg, camState.config);
+  const fastInterval = batteryWakeIntervalMs(cfg, camState.config);
+  const sleepInterval = Math.max(
+    fastInterval,
+    batterySleepIntervalMs(cfg, camState.config),
+  );
+  const wakeWindowMs = camState.config.wakeWindowMs;
 
   if (camState.privacyOn === true) {
     // Masked: do not touch the camera. A slow re-check keeps the state
     // honest, because the mask can be lifted in the Tapo app where the
     // plugin cannot see it.
     const sinceCheck = Date.now() - (camState._lastMaskedCheck || 0);
-    if (sinceCheck < MASKED_RECHECK_INTERVAL_MS) return interval;
+    if (sinceCheck < MASKED_RECHECK_INTERVAL_MS) {
+      return Math.max(1000, MASKED_RECHECK_INTERVAL_MS - sinceCheck);
+    }
     camState._lastMaskedCheck = Date.now();
     const maskedIp = camState.config.ipAddress;
-    if (!maskedIp) return interval;
-    if (!(await probeReachable(maskedIp))) return interval;
-    // It is awake: the cheapest moment to learn whether the lens is still
-    // covered, and to read the battery it is answering for anyway.
-    await refreshCameraState(did, camState, api);
-    return interval;
+    if (!maskedIp) return MASKED_RECHECK_INTERVAL_MS;
+    // The re-check is rare and any probe wakes the camera anyway, so wait for
+    // it to answer and read the state it is awake for.
+    if (!(await wakeCamera(maskedIp, wakeWindowMs))) return MASKED_RECHECK_INTERVAL_MS;
+    await refreshCameraState(did, camState, api, { force: true });
+    return camState.privacyOn === true ? MASKED_RECHECK_INTERVAL_MS : fastInterval;
   }
 
   const ip = camState.config.ipAddress;
@@ -1318,43 +1459,45 @@ async function wakeCycle({ did, camState, api, cfg }) {
     // No address yet: keep the loop alive, so a later discovery cycle that
     // fills the address in starts detecting motion. Returning without
     // re-arming used to end the detection for good.
-    return interval;
+    return fastInterval;
   }
 
-  const reachable = await probeReachable(ip);
+  const reachable = await wakeCamera(ip, wakeWindowMs);
   const prev = camState._lastWakeReachable;
   camState._lastWakeReachable = reachable;
-  if (reachable) {
-    // The camera is awake: a lens-mask change it did not take earlier can
-    // be delivered now.
-    pushPendingLensMask(camState);
-  }
   if (prev !== reachable) {
-    // The camera's sleep/wake cycle, as the plugin sees it. A camera that
-    // flips every couple of probes is being woken by something — often by
-    // the probe itself.
+    // The camera's sleep/wake cycle, as the plugin sees it.
     log(
       "debug",
       `${camState.config.name}: ${reachable ? "awake" : "asleep"}`,
     );
   }
 
-  // The first probe after the mask was lifted is a baseline, not a wake-up:
-  // the edge detector below only knows "was not reachable before".
+  // The first check after the mask was lifted is a baseline, not a wake-up.
   if (camState._needsBaseline) {
     camState._needsBaseline = false;
-    return interval;
+    resetWakeBackoff(camState);
+    return fastInterval;
   }
 
-  const wakeEdge = prev !== true;
-  if (reachable && wakeEdge && !liveViewProcesses.has(did)) {
-    // The camera just answered, so read the state it is already awake to
-    // report. Battery cameras have no poll loop, so this is the only chance to
-    // refresh toggles that changed in the Tapo app.
-    refreshCameraState(did, camState, api, { force: true });
+  // A live view keeps the camera awake already; do not add a check on top.
+  if (reachable && liveViewProcesses.has(did)) {
+    pushPendingLensMask(camState);
+    resetWakeBackoff(camState);
+    return batterySaverActive(camState, cfg) ? sleepInterval : fastInterval;
+  }
+
+  let detected = false;
+  if (reachable) {
+    // The camera answered: deliver a lens-mask change it did not take earlier
+    // and read the state it is awake to report.
+    pushPendingLensMask(camState);
+    await refreshCameraState(did, camState, api, { force: true });
     // Only a camera-recorded detection is motion. A bare reachability edge can
-    // be the probe itself waking the camera.
-    const detected = await recordedDetectionSinceLastCheck(camState);
+    // be the wake-up itself. The detection list is read on every check over
+    // the whole elapsed window, so a detection recorded while the camera was
+    // briefly awake is still found on the next check.
+    detected = await recordedDetectionSinceLastCheck(camState);
     if (detected && camState.privacyOn !== true) {
       if (camState._wakeMotionTimer) clearTimeout(camState._wakeMotionTimer);
       api.updateDeviceState(did, { motion: true });
@@ -1362,13 +1505,8 @@ async function wakeCycle({ did, camState, api, cfg }) {
         if (cameraDevices.has(did)) api.updateDeviceState(did, { motion: false });
         camState._wakeMotionTimer = null;
       }, WAKE_MOTION_PULSE_MS);
-    } else if (!detected) {
-      log(
-        "debug",
-        `${camState.config.name}: wake with no recorded detection — not reporting motion`,
-      );
     }
-  } else if (!reachable) {
+  } else {
     // Went to sleep: clear pending reset and mark idle.
     if (camState._wakeMotionTimer) {
       clearTimeout(camState._wakeMotionTimer);
@@ -1376,7 +1514,18 @@ async function wakeCycle({ did, camState, api, cfg }) {
     }
     api.updateDeviceState(did, { motion: false });
   }
-  return interval;
+
+  let delay;
+  if (detected) {
+    resetWakeBackoff(camState);
+    delay = fastInterval;
+  } else {
+    camState._quietChecks = (camState._quietChecks || 0) + 1;
+    const step = Math.min(camState._quietChecks, 20);
+    delay = Math.min(sleepInterval, fastInterval * Math.pow(2, step));
+  }
+  if (batterySaverActive(camState, cfg)) delay = sleepInterval;
+  return delay;
 }
 
 // ── Camera discovery ──────────────────────────────────────────────────
@@ -1792,6 +1941,8 @@ async function discoverCameras(cfg, api) {
             ? resolvePrivacyFromStatus(status)
             : (loadPrivacyState()[did]?.privacyOn ?? null),
           _lastDetectionCheckAt: Date.now(),
+          _batteryPercent: typeof state.battery === "number" ? state.battery : undefined,
+          _quietChecks: 0,
         });
         // The camera answered, so its own answer is the truth: keep it for
         // the next start, when it may be asleep and cannot be asked.
@@ -1943,6 +2094,7 @@ async function discoverCameras(cfg, api) {
         // Establish the baseline: a camera that is already awake at startup
         // has not just woken up, so it must not raise a motion event.
         const camState = cameraDevices.get(did);
+        camState._wakeCheck = wakeCheck;
         camState._lastWakeReachable = await probeReachable(camState.config.ipAddress);
         const wakeInterval = batteryWakeIntervalMs(cfg, camState.config);
         const timer = setTimeout(wakeCheck, wakeInterval);
@@ -2214,6 +2366,9 @@ module.exports = {
               }
             }
           }
+          // A user interaction means the camera may be awake: do not leave it
+          // waiting out a long sleep backoff for its next probe.
+          if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
         } catch (e) {
           log(
             "error",
@@ -2352,6 +2507,9 @@ module.exports = {
     ffmpegBinary,
     resolvePrivacyFromStatus,
     batteryWakeIntervalMs,
+    batterySleepIntervalMs,
+    batterySaverActive,
+    detectionKey,
     applyPrivacy,
     pushPendingLensMask,
     setLog: (fn) => {

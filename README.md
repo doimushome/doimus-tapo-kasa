@@ -17,7 +17,9 @@ The only required settings are `hubs.email` and `hubs.password`. Everything else
 | `hubs.devices` | auto | Hub IP addresses, if you want to set them manually |
 | `cloud.localOnly` | `true` | Only list cameras on this network |
 | `cloud.discoverCameras` | `true` | Auto-list cameras from your account |
-| `batteryWakeInterval` | 60000 | How often a sleeping battery camera is checked (ms; lower = faster alerts, more battery use) |
+| `batteryWakeInterval` | 60000 | How often an active or recently awake battery camera is checked (ms; lower = faster alerts, more battery use) |
+| `batterySleepInterval` | 600000 | Ceiling the check interval backs off to while a battery camera keeps staying asleep (ms; higher = less battery use, slower alerts) |
+| `batterySaverPercent` | 20 | At or below this battery percentage, background checks always use the sleeping interval (0 disables) |
 | `notifications.batteryMotionCooldownMs` | 300000 | Minimum gap between motion pushes (ms; 5 minutes by default) |
 
 Advanced settings cover polling intervals, manual camera entries, RTSP credentials, and per-camera tuning.
@@ -28,6 +30,8 @@ Advanced settings cover polling intervals, manual camera entries, RTSP credentia
 - **Cameras**: live view, motion, privacy mode, alarm, notifications, motion detection, status LED, battery level. Doorbells also expose a press event.
 
 Battery cameras sleep between events. Their battery level is read whenever they wake; the last image stays on the card so you can recognise the camera at a glance. A wake-up is reported as motion only when the camera recorded a detection — a reachability probe waking the camera is not motion.
+
+Checking a sleeping battery camera wakes it for a while (each packet wakes its WiFi radio, and the camera answers its control port a few seconds later), so every check waits for the camera to answer and reads its status, battery and detection list in that same wake. The interval then adapts to activity: `batteryWakeInterval` while active, doubling on each quiet check up to `batterySleepInterval` (10 minutes by default), resetting when a detection is found or the app interacts with the camera. Detections are read from the camera's own detection list over the whole elapsed window and de-duplicated, so a slower cadence delays the alert but does not drop the event. Masked cameras are only re-checked every few hours, and below `batterySaverPercent` background checks stay on the sleeping cadence.
 
 ### Battery camera live view
 
