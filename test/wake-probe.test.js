@@ -45,7 +45,23 @@ function makeCamState(overrides = {}) {
       batteryCalls: 0,
       statusCalls: 0,
       detectionCalls: 0,
+      snapshotCalls: 0,
       detectionEvents: [{ start_time: 1 }],
+      async getWakeSnapshot({ startTime = null, endTime = null } = {}) {
+        this.snapshotCalls += 1;
+        const status = await this.getStatus();
+        const battery = await this.getBatteryInfo();
+        const clockSeconds = await this.getClockSeconds();
+        let detections = null;
+        if (startTime != null && endTime != null) {
+          try {
+            detections = await this.searchDetectionList(startTime, endTime);
+          } catch (_) {
+            detections = null;
+          }
+        }
+        return { status, battery, clockSeconds, detections };
+      },
       async getClockSeconds() {
         return Math.floor(Date.now() / 1000);
       },
@@ -139,6 +155,22 @@ test("a camera that wakes up publishes motion once and reads its battery", async
   const motions = api.published.filter((p) => p.motion === true);
   assert.equal(motions.length, 1, "a wake-up publishes motion exactly once");
   assert.equal(camState.client.batteryCalls, 1, "the awake camera is asked for its battery");
+});
+
+test("a wake check reads status, battery, clock and detections in one request", async (t) => {
+  const probe = fakeNet(true);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({ _lastWakeReachable: false });
+  t.after(() => unrefPulse(camState));
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+  await flush();
+
+  assert.equal(camState.client.snapshotCalls, 1, "one combined camera request");
+  assert.equal(camState.client.statusCalls, 1);
+  assert.equal(camState.client.batteryCalls, 1);
+  assert.equal(camState.client.detectionCalls, 1);
 });
 
 test("a wake with no recorded detection publishes no motion", async (t) => {

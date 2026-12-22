@@ -1076,6 +1076,33 @@ function stateRefreshIsFresh(camState) {
   return Date.now() - (camState._lastStateRefresh || 0) < CAMERA_STATE_REFRESH_CACHE_MS;
 }
 
+// Apply a status + battery read to the device: the camera just answered, so it
+// is the authority on its own lens state and toggles. Shared by the on-demand
+// refresh and the battery camera's wake check.
+function applyCameraSnapshot(did, camState, api, status, batteryInfo) {
+  const camConfig = camState.config;
+  camState.status = status;
+  camState._lastAwakeAt = Date.now();
+
+  // The camera just answered, so it is the authority on its own lens state:
+  // keep the plugin's copy in step with what the app shows, and deliver a
+  // lens-mask change it did not take earlier.
+  applyPrivacy(did, camState, api, resolvePrivacyFromStatus(status));
+  pushPendingLensMask(camState);
+
+  const updates = cameraUpdates(camConfig, status);
+
+  if (camState.isBatteryPowered && !camConfig.disableBatteryReporting) {
+    if (batteryInfo?.percent != null) {
+      updates.battery = batteryInfo.percent;
+      camState._batteryPercent = batteryInfo.percent;
+    }
+    if (batteryInfo?.low != null) updates.battery_low = batteryInfo.low;
+  }
+
+  api.updateDeviceState(did, updates);
+}
+
 // On-demand status + battery read for cameras that are not periodically polled
 // (battery/doorbell models). Never throws: a sleeping camera is a normal state,
 // not an error. Mains cameras keep their poll loop, so this is only used for
@@ -1086,29 +1113,13 @@ async function refreshCameraState(did, camState, api, { force = false } = {}) {
   camState._lastStateRefresh = Date.now();
   try {
     const status = await camState.client.getStatus();
-    camState.status = status;
-    camState._lastAwakeAt = Date.now();
-
-    // The camera just answered, so it is the authority on its own lens state:
-    // keep the plugin's copy in step with what the app shows, and deliver a
-    // lens-mask change it did not take earlier.
-    applyPrivacy(did, camState, api, resolvePrivacyFromStatus(status));
-    pushPendingLensMask(camState);
-
-    const updates = cameraUpdates(camConfig, status);
-
+    let batteryInfo = null;
     if (camState.isBatteryPowered && !camConfig.disableBatteryReporting) {
-      const batteryInfo = await camState.client
+      batteryInfo = await camState.client
         .getBatteryInfo()
         .catch(() => null);
-      if (batteryInfo?.percent != null) {
-        updates.battery = batteryInfo.percent;
-        camState._batteryPercent = batteryInfo.percent;
-      }
-      if (batteryInfo?.low != null) updates.battery_low = batteryInfo.low;
     }
-
-    api.updateDeviceState(did, updates);
+    applyCameraSnapshot(did, camState, api, status, batteryInfo);
   } catch (e) {
     camState._lastStateRefresh = 0;
     log("debug", `On-demand refresh failed for ${camConfig.name}: ${e.message}`);
@@ -1351,7 +1362,7 @@ function detectionKey(event) {
   return String(event);
 }
 
-// Whether the camera recorded a detection since the previous check.
+// The detection search window for one check.
 //
 // A reachability edge is not motion on its own: battery cameras keep their
 // WiFi association in power save, so a unicast packet delivered to them (our
@@ -1363,40 +1374,43 @@ function detectionKey(event) {
 // detection recorded while it was briefly awake must still be reported when
 // it is next caught. An overlap tolerates clips indexed a little late;
 // already-seen detections are filtered by key.
-async function recordedDetectionSinceLastCheck(camState) {
+function detectionWindow(camState) {
   const nowMs = Date.now();
   const floorMs = Math.max(
     camState._lastDetectionCheckAt || nowMs - WAKE_DETECTION_LOOKBACK_MS,
     nowMs - MAX_WAKE_DETECTION_LOOKBACK_MS,
   );
   const sinceMs = Math.max(0, floorMs - WAKE_DETECTION_OVERLAP_MS);
-  try {
-    let offsetSec = 0;
-    const clockSec = await camState.client.getClockSeconds();
-    if (clockSec != null) offsetSec = Math.floor(nowMs / 1000) - clockSec;
-    const startSec = Math.floor(sinceMs / 1000) + offsetSec;
-    const endSec = Math.floor(nowMs / 1000) + 60 + offsetSec;
-    const events = await camState.client.searchDetectionList(startSec, endSec);
-    camState._lastDetectionCheckAt = nowMs;
-    if (!Array.isArray(events) || events.length === 0) return false;
+  // Camera clock minus host clock (seconds), cached from the previous check.
+  const offsetSec = camState._cameraClockOffsetSec || 0;
+  return {
+    nowMs,
+    startSec: Math.floor(sinceMs / 1000) + offsetSec,
+    endSec: Math.floor(nowMs / 1000) + 60 + offsetSec,
+  };
+}
 
-    const seen = (camState._seenDetections ||= new Map());
-    const cutoff = nowMs - MAX_WAKE_DETECTION_LOOKBACK_MS * 2;
-    for (const [key, at] of seen) {
-      if (at < cutoff) seen.delete(key);
-    }
-    let fresh = false;
-    for (const event of events) {
-      const key = detectionKey(event);
-      if (seen.has(key)) continue;
-      seen.set(key, nowMs);
-      fresh = true;
-    }
-    return fresh;
-  } catch (e) {
-    log("debug", `${camState.config.name}: detection check failed: ${e.message}`);
-    return false;
+// Fold a detection list into the seen set and report whether anything new was
+// recorded. `events` is null when the detection request itself failed — the
+// check marker stays where it was so the next check retries the window.
+function processDetections(camState, events, nowMs) {
+  if (!Array.isArray(events)) return false;
+  camState._lastDetectionCheckAt = nowMs;
+  if (events.length === 0) return false;
+
+  const seen = (camState._seenDetections ||= new Map());
+  const cutoff = nowMs - MAX_WAKE_DETECTION_LOOKBACK_MS * 2;
+  for (const [key, at] of seen) {
+    if (at < cutoff) seen.delete(key);
   }
+  let fresh = false;
+  for (const event of events) {
+    const key = detectionKey(event);
+    if (seen.has(key)) continue;
+    seen.set(key, nowMs);
+    fresh = true;
+  }
+  return fresh;
 }
 
 // Put a battery camera back on the fast cadence right now. A user action
@@ -1414,6 +1428,43 @@ function nudgeBatteryProbe(did, delayMs = 1000) {
   const timer = setTimeout(() => camState._wakeCheck(), delayMs);
   timer.unref();
   cameraPollTimers.set(did, timer);
+}
+
+// Read status, battery, clock and (optionally) the detection list from an
+// awake camera. The real client does it in one multipleRequest so the camera
+// spends as little time awake as possible; the per-method fallback keeps
+// stripped-down test clients working.
+async function readCameraSnapshot(camState, { detectionWindow: window } = {}) {
+  if (typeof camState.client.getWakeSnapshot === "function") {
+    const snapshot = await camState.client.getWakeSnapshot(
+      window ? { startTime: window.startSec, endTime: window.endSec } : {},
+    );
+    return {
+      status: snapshot?.status || {},
+      battery: snapshot?.battery ?? null,
+      clockSeconds: snapshot?.clockSeconds ?? null,
+      detections: window ? (snapshot?.detections ?? null) : null,
+    };
+  }
+  const status = await camState.client.getStatus();
+  const battery =
+    camState.isBatteryPowered && !camState.config.disableBatteryReporting
+      ? await camState.client.getBatteryInfo().catch(() => null)
+      : null;
+  let clockSeconds = null;
+  let detections = null;
+  if (window) {
+    try {
+      clockSeconds = await camState.client.getClockSeconds();
+      detections = await camState.client.searchDetectionList(
+        window.startSec,
+        window.endSec,
+      );
+    } catch (_) {
+      detections = null;
+    }
+  }
+  return { status, battery, clockSeconds, detections };
 }
 
 // One wake-detection cycle for a battery camera.
@@ -1450,7 +1501,14 @@ async function wakeCycle({ did, camState, api, cfg }) {
     // The re-check is rare and any probe wakes the camera anyway, so wait for
     // it to answer and read the state it is awake for.
     if (!(await wakeCamera(maskedIp, wakeWindowMs))) return MASKED_RECHECK_INTERVAL_MS;
-    await refreshCameraState(did, camState, api, { force: true });
+    try {
+      const snapshot = await readCameraSnapshot(camState);
+      camState._lastStateRefresh = Date.now();
+      applyCameraSnapshot(did, camState, api, snapshot.status, snapshot.battery);
+    } catch (e) {
+      camState._lastStateRefresh = 0;
+      log("debug", `${camState.config.name}: masked re-check failed: ${e.message}`);
+    }
     return camState.privacyOn === true ? MASKED_RECHECK_INTERVAL_MS : fastInterval;
   }
 
@@ -1460,6 +1518,14 @@ async function wakeCycle({ did, camState, api, cfg }) {
     // fills the address in starts detecting motion. Returning without
     // re-arming used to end the detection for good.
     return fastInterval;
+  }
+
+  // A live view keeps the camera awake already; do not add a check on top.
+  // The normal cadence resumes once playback stops.
+  if (liveViewProcesses.has(did)) {
+    pushPendingLensMask(camState);
+    resetWakeBackoff(camState);
+    return batterySaverActive(camState, cfg) ? sleepInterval : fastInterval;
   }
 
   const reachable = await wakeCamera(ip, wakeWindowMs);
@@ -1480,24 +1546,28 @@ async function wakeCycle({ did, camState, api, cfg }) {
     return fastInterval;
   }
 
-  // A live view keeps the camera awake already; do not add a check on top.
-  if (reachable && liveViewProcesses.has(did)) {
-    pushPendingLensMask(camState);
-    resetWakeBackoff(camState);
-    return batterySaverActive(camState, cfg) ? sleepInterval : fastInterval;
-  }
-
   let detected = false;
   if (reachable) {
     // The camera answered: deliver a lens-mask change it did not take earlier
-    // and read the state it is awake to report.
+    // and read the state it is awake to report. Everything comes back in one
+    // request so the camera is not kept awake for several round trips.
     pushPendingLensMask(camState);
-    await refreshCameraState(did, camState, api, { force: true });
-    // Only a camera-recorded detection is motion. A bare reachability edge can
-    // be the wake-up itself. The detection list is read on every check over
-    // the whole elapsed window, so a detection recorded while the camera was
-    // briefly awake is still found on the next check.
-    detected = await recordedDetectionSinceLastCheck(camState);
+    const window = detectionWindow(camState);
+    try {
+      const snapshot = await readCameraSnapshot(camState, {
+        detectionWindow: window,
+      });
+      camState._lastStateRefresh = Date.now();
+      if (typeof snapshot.clockSeconds === "number") {
+        camState._cameraClockOffsetSec =
+          snapshot.clockSeconds - Math.floor(window.nowMs / 1000);
+      }
+      applyCameraSnapshot(did, camState, api, snapshot.status, snapshot.battery);
+      detected = processDetections(camState, snapshot.detections, window.nowMs);
+    } catch (e) {
+      camState._lastStateRefresh = 0;
+      log("debug", `${camState.config.name}: wake check failed: ${e.message}`);
+    }
     if (detected && camState.privacyOn !== true) {
       if (camState._wakeMotionTimer) clearTimeout(camState._wakeMotionTimer);
       api.updateDeviceState(did, { motion: true });
@@ -2262,6 +2332,9 @@ module.exports = {
                 "warn",
                 `Camera ${camState.config.name} did not take the lens mask change (${e.message}); it will be applied when it answers`,
               );
+              // The camera was asleep; check again soon so the pending change
+              // is applied without waiting out a long sleep backoff.
+              if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
             }
           } else if (key === "alarm") {
             await camState.client.setStatus("alarm", value);
@@ -2281,6 +2354,7 @@ module.exports = {
             startLiveView(deviceId, camState, api);
           } else if (key === "p2p_stop") {
             stopLiveView(deviceId);
+            if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
           }
           // ── Live-view signalling relay (app + hub) ─────────────
           // The app starts the relay with `{action:"relay_start"}` and stops it
@@ -2363,17 +2437,20 @@ module.exports = {
                 startLiveView(deviceId, camState, api);
               } else if (isStop) {
                 stopLiveView(deviceId);
+                // The stream just woke the camera; one check now is cheap and
+                // picks up battery and any detection recorded while watching.
+                if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
               }
             }
           }
-          // A user interaction means the camera may be awake: do not leave it
-          // waiting out a long sleep backoff for its next probe.
-          if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
         } catch (e) {
           log(
             "error",
             `Failed to send command to camera ${deviceId}: ${e.message}`,
           );
+          // A failed command means the camera was likely asleep: do not leave
+          // it waiting out a long sleep backoff before the next check.
+          if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
         }
       }
     });

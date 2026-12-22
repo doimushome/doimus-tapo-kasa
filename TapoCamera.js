@@ -15,6 +15,40 @@ const ERROR_CODES_MAP = {
   "-40413": "Invalid device confirm",
 };
 
+// Request fragments shared by the individual getters and the combined
+// wake-check request, so one awake camera cycle is one HTTP round trip.
+const STATUS_REQUESTS = [
+  {
+    method: "getAlertConfig",
+    params: { msg_alarm: { name: "chn1_msg_alarm_info" } },
+  },
+  {
+    method: "getLensMaskConfig",
+    params: { lens_mask: { name: "lens_mask_info" } },
+  },
+  {
+    method: "getMsgPushConfig",
+    params: { msg_push: { name: "chn1_msg_push_info" } },
+  },
+  {
+    method: "getDetectionConfig",
+    params: { motion_detection: { name: "motion_det" } },
+  },
+  { method: "getLedStatus", params: { led: { name: "config" } } },
+];
+const BATTERY_INFO_REQUEST = {
+  method: "getBatteryInfo",
+  params: { battery_info: { name: ["battery_info"] } },
+};
+const BASIC_INFO_REQUEST = {
+  method: "getDeviceInfo",
+  params: { device_info: { name: ["basic_info"] } },
+};
+const CLOCK_REQUEST = {
+  method: "getClockStatus",
+  params: { system: { name: "clock_status" } },
+};
+
 // The cloud password hashed the way the camera asks for it: MD5 (or SHA-256
 // on newer firmware), upper-case hex.
 function hashPassword(password, method) {
@@ -724,60 +758,119 @@ class TapoCameraClient {
     }
   }
 
-  async getStatus() {
-    const responseData = await this.apiRequest({
-      method: "multipleRequest",
-      params: {
-        requests: [
-          {
-            method: "getAlertConfig",
-            params: { msg_alarm: { name: "chn1_msg_alarm_info" } },
-          },
-          {
-            method: "getLensMaskConfig",
-            params: { lens_mask: { name: "lens_mask_info" } },
-          },
-          {
-            method: "getMsgPushConfig",
-            params: { msg_push: { name: "chn1_msg_push_info" } },
-          },
-          {
-            method: "getDetectionConfig",
-            params: { motion_detection: { name: "motion_det" } },
-          },
-          { method: "getLedStatus", params: { led: { name: "config" } } },
-        ],
-      },
-    });
-
-    const operations = responseData.result.responses;
-
-    const alert = operations.find((r) => r.method === "getAlertConfig");
-    const lensMask = operations.find((r) => r.method === "getLensMaskConfig");
-    const notifications = operations.find(
-      (r) => r.method === "getMsgPushConfig",
-    );
-    const motionDetection = operations.find(
-      (r) => r.method === "getDetectionConfig",
-    );
-    const led = operations.find((r) => r.method === "getLedStatus");
+  statusFromOperations(operations) {
+    const ops = Array.isArray(operations) ? operations : [];
+    const find = (method) => ops.find((r) => r.method === method);
+    const alert = find("getAlertConfig");
+    const lensMask = find("getLensMaskConfig");
+    const notifications = find("getMsgPushConfig");
+    const motionDetection = find("getDetectionConfig");
+    const led = find("getLedStatus");
 
     return {
-      alarm: alert
+      alarm: alert?.result?.msg_alarm?.chn1_msg_alarm_info
         ? alert.result.msg_alarm.chn1_msg_alarm_info.enabled === "on"
         : undefined,
-      eyes: lensMask
+      eyes: lensMask?.result?.lens_mask?.lens_mask_info
         ? lensMask.result.lens_mask.lens_mask_info.enabled === "off"
         : undefined,
-      notifications: notifications
+      notifications: notifications?.result?.msg_push?.chn1_msg_push_info
         ? notifications.result.msg_push.chn1_msg_push_info
             .notification_enabled === "on"
         : undefined,
-      motionDetection: motionDetection
+      motionDetection: motionDetection?.result?.motion_detection?.motion_det
         ? motionDetection.result.motion_detection.motion_det.enabled === "on"
         : undefined,
-      led: led ? led.result.led.config.enabled === "on" : undefined,
+      led: led?.result?.led?.config
+        ? led.result.led.config.enabled === "on"
+        : undefined,
     };
+  }
+
+  batteryFromOperations(operations) {
+    const ops = Array.isArray(operations) ? operations : [];
+    const batteryOp = ops.find((o) => o.method === "getBatteryInfo");
+    if (batteryOp?.error_code === 0 && batteryOp.result?.battery_info) {
+      const info = batteryOp.result.battery_info;
+      const percent = info.battery_percent ?? info.percent;
+      if (percent != null) {
+        return { percent, low: (percent ?? 100) <= 20 };
+      }
+    }
+    const deviceOp = ops.find((o) => o.method === "getDeviceInfo");
+    const info = deviceOp?.result?.device_info?.basic_info;
+    const percent = info?.battery_percent;
+    if (typeof percent === "number") {
+      const low =
+        typeof info?.low_battery === "boolean"
+          ? info.low_battery
+          : percent <= 20;
+      return { percent, low };
+    }
+    return null;
+  }
+
+  // Everything one battery-camera wake needs, in a single HTTP round trip:
+  // toggles, battery, clock and (when a window is given) the detection list.
+  // Every extra request extends how long the camera stays awake.
+  async getWakeSnapshot({ startTime = null, endTime = null } = {}) {
+    const requests = [
+      ...STATUS_REQUESTS,
+      BATTERY_INFO_REQUEST,
+      BASIC_INFO_REQUEST,
+      CLOCK_REQUEST,
+    ];
+    const wantDetections = startTime != null && endTime != null;
+    if (wantDetections) {
+      requests.push({
+        method: "searchDetectionList",
+        params: {
+          playback: {
+            search_detection_list: {
+              start_index: 0,
+              channel: 0,
+              start_time: startTime,
+              end_time: endTime,
+              end_index: 999,
+            },
+          },
+        },
+      });
+    }
+    const responseData = await this.apiRequest({
+      method: "multipleRequest",
+      params: { requests },
+    });
+    const operations = responseData?.result?.responses;
+    const ops = Array.isArray(operations) ? operations : [];
+    const clockOp = ops.find((o) => o.method === "getClockStatus");
+    const clockSeconds = Number.isFinite(
+      clockOp?.result?.system?.clock_status?.seconds_from_1970,
+    )
+      ? clockOp.result.system.clock_status.seconds_from_1970
+      : null;
+    let detections = null;
+    if (wantDetections) {
+      const detectionOp = ops.find((o) => o.method === "searchDetectionList");
+      if (detectionOp?.error_code === 0) {
+        const list = detectionOp?.result?.playback?.search_detection_list;
+        detections = Array.isArray(list) ? list : [];
+      }
+    }
+    return {
+      status: this.statusFromOperations(ops),
+      battery: this.batteryFromOperations(ops),
+      clockSeconds,
+      detections,
+    };
+  }
+
+  async getStatus() {
+    const responseData = await this.apiRequest({
+      method: "multipleRequest",
+      params: { requests: STATUS_REQUESTS },
+    });
+    return this.statusFromOperations(responseData?.result?.responses);
   }
 }
 
