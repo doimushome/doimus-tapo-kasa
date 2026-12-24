@@ -1088,7 +1088,7 @@ function applyCameraSnapshot(did, camState, api, status, batteryInfo) {
   // keep the plugin's copy in step with what the app shows, and deliver a
   // lens-mask change it did not take earlier.
   applyPrivacy(did, camState, api, resolvePrivacyFromStatus(status));
-  pushPendingLensMask(camState);
+  pushPendingLensMask(camState, did, api);
 
   const updates = cameraUpdates(camConfig, status);
 
@@ -1219,15 +1219,38 @@ function loadPrivacyState() {
   }
 }
 
+function writePrivacyState(state) {
+  fs.mkdirSync(path.dirname(PRIVACY_STATE_FILE), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(PRIVACY_STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+}
+
 function savePrivacyState(cameraId, privacyOn) {
   if (!cameraId) return;
   try {
     const state = loadPrivacyState();
-    state[cameraId] = { privacyOn: !!privacyOn };
-    fs.mkdirSync(path.dirname(PRIVACY_STATE_FILE), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(PRIVACY_STATE_FILE, JSON.stringify(state, null, 2), { mode: 0o600 });
+    state[cameraId] = { ...(state[cameraId] || {}), privacyOn: !!privacyOn };
+    writePrivacyState(state);
   } catch (_) {
     // Best effort — a lost record only means we probe a masked camera again.
+  }
+}
+
+// The lens-mask change the user asked for while the camera could not take it
+// (a sleeping battery camera). Kept in the same record so a plugin restart does
+// not lose the intent: the camera stays the authority on its lens, and this is
+// the value the plugin delivers the moment the camera answers.
+function savePendingLensMask(cameraId, eyesValue) {
+  if (!cameraId) return;
+  try {
+    const state = loadPrivacyState();
+    const entry = { ...(state[cameraId] || {}) };
+    if (eyesValue === null || eyesValue === undefined) delete entry.pendingEyes;
+    else entry.pendingEyes = !!eyesValue;
+    if (Object.keys(entry).length === 0) delete state[cameraId];
+    else state[cameraId] = entry;
+    writePrivacyState(state);
+  } catch (_) {
+    // Best effort — a lost intent only means the change has to be asked again.
   }
 }
 
@@ -1322,26 +1345,35 @@ function applyPrivacy(did, camState, api, privacyOn) {
 
 // Push a lens-mask change the camera did not accept yet — a camera that is
 // asleep cannot take it, and the user's intent must not be lost with it.
-// The camera stays the authority on its own lens state: the plugin only
-// claims "masked" once the camera has confirmed it.
-function pushPendingLensMask(camState) {
+// The camera stays the authority on its own lens state: the plugin only claims
+// the new state once the camera has confirmed it.
+//
+// Resolves true only when the camera accepted the change, so a wake cycle can
+// deliver the intent before it reads the camera's status.
+async function pushPendingLensMask(camState, did, api) {
   if (camState._pendingLensMask === null || camState._pendingLensMask === undefined) {
-    return;
+    return false;
   }
   const wanted = camState._pendingLensMask;
   camState._pendingLensMask = null;
-  camState.client
-    .setStatus("eyes", wanted)
-    .then(() => {
-      log("info", `${camState.config.name}: the pending lens mask change was applied`);
-    })
-    .catch((e) => {
-      camState._pendingLensMask = wanted;
-      log(
-        "debug",
-        `Pending lens mask change still not applied for ${camState.config.name}: ${e.message}`,
-      );
-    });
+  savePendingLensMask(did, null);
+  try {
+    await camState.client.setStatus("eyes", wanted);
+    log("info", `${camState.config.name}: the pending lens mask change was applied`);
+    // The camera just confirmed the change, so the plugin adopts it: the
+    // privacy record, the probe cadence and the motion baseline all follow
+    // the confirmed value instead of the stale assumption that was kept.
+    if (api && did) applyPrivacy(did, camState, api, !wanted);
+    return true;
+  } catch (e) {
+    camState._pendingLensMask = wanted;
+    savePendingLensMask(did, wanted);
+    log(
+      "debug",
+      `Pending lens mask change still not applied for ${camState.config.name}: ${e.message}`,
+    );
+    return false;
+  }
 }
 
 // Identity of one recorded detection, for de-duplicating an overlapping
@@ -1487,7 +1519,12 @@ async function wakeCycle({ did, camState, api, cfg }) {
   );
   const wakeWindowMs = camState.config.wakeWindowMs;
 
-  if (camState.privacyOn === true) {
+  // A masked camera is not touched at all — unless the user asked for the
+  // lens to be opened while the camera was asleep. That intent is still
+  // outstanding, so the probe pause applies only to a camera with nothing to
+  // deliver: the wake that delivers the unmask is the camera's baseline.
+  const pendingUnmask = camState.privacyOn === true && camState._pendingLensMask === true;
+  if (camState.privacyOn === true && !pendingUnmask) {
     // Masked: do not touch the camera. A slow re-check keeps the state
     // honest, because the mask can be lifted in the Tapo app where the
     // plugin cannot see it.
@@ -1523,7 +1560,7 @@ async function wakeCycle({ did, camState, api, cfg }) {
   // A live view keeps the camera awake already; do not add a check on top.
   // The normal cadence resumes once playback stops.
   if (liveViewProcesses.has(did)) {
-    pushPendingLensMask(camState);
+    await pushPendingLensMask(camState, did, api);
     resetWakeBackoff(camState);
     return batterySaverActive(camState, cfg) ? sleepInterval : fastInterval;
   }
@@ -1550,8 +1587,10 @@ async function wakeCycle({ did, camState, api, cfg }) {
   if (reachable) {
     // The camera answered: deliver a lens-mask change it did not take earlier
     // and read the state it is awake to report. Everything comes back in one
-    // request so the camera is not kept awake for several round trips.
-    pushPendingLensMask(camState);
+    // request so the camera is not kept awake for several round trips. Delivery
+    // is awaited first so the snapshot reads the lens state the camera just
+    // confirmed instead of the one it had while asleep.
+    await pushPendingLensMask(camState, did, api);
     const window = detectionWindow(camState);
     try {
       const snapshot = await readCameraSnapshot(camState, {
@@ -1568,7 +1607,7 @@ async function wakeCycle({ did, camState, api, cfg }) {
       camState._lastStateRefresh = 0;
       log("debug", `${camState.config.name}: wake check failed: ${e.message}`);
     }
-    if (detected && camState.privacyOn !== true) {
+    if (detected && camState.privacyOn !== true && !pendingUnmask) {
       if (camState._wakeMotionTimer) clearTimeout(camState._wakeMotionTimer);
       api.updateDeviceState(did, { motion: true });
       camState._wakeMotionTimer = setTimeout(() => {
@@ -1998,22 +2037,35 @@ async function discoverCameras(cfg, api) {
           "info",
           `Registered ${finalType}: ${camConfig.name} (${camConfig.ipAddress || "no LAN address yet"})${probe.reachable ? "" : " — offline"}`,
         );
+        // Whether the lens is covered, as far as we know it: from the
+        // camera when it answered, otherwise from the last record we kept.
+        // `null` means unknown — nobody answered, so nothing is guessed.
+        // A lens-mask change asked for while the camera was asleep is kept
+        // too, so a plugin restart still delivers it when the camera answers.
+        const savedPrivacy = loadPrivacyState()[did] || {};
+        let pendingLensMask = savedPrivacy.pendingEyes ?? null;
+        if (pendingLensMask !== null && probe.reachable) {
+          const resolved = resolvePrivacyFromStatus(status);
+          if (resolved !== null && resolved === !pendingLensMask) pendingLensMask = null;
+        }
+
         cameraDevices.set(did, {
           config: camConfig,
           client,
           status,
           isDoorbell,
           isBatteryPowered,
-          // Whether the lens is covered, as far as we know it: from the
-          // camera when it answered, otherwise from the last record we kept.
-          // `null` means unknown — nobody answered, so nothing is guessed.
           privacyOn: probe.reachable
             ? resolvePrivacyFromStatus(status)
-            : (loadPrivacyState()[did]?.privacyOn ?? null),
+            : (savedPrivacy.privacyOn ?? null),
+          _pendingLensMask: pendingLensMask,
           _lastDetectionCheckAt: Date.now(),
           _batteryPercent: typeof state.battery === "number" ? state.battery : undefined,
           _quietChecks: 0,
         });
+        if (pendingLensMask === null && savedPrivacy.pendingEyes != null) {
+          savePendingLensMask(did, null);
+        }
         // The camera answered, so its own answer is the truth: keep it for
         // the next start, when it may be asleep and cannot be asked.
         if (probe.reachable) {
@@ -2323,9 +2375,11 @@ module.exports = {
             // "masked" once the camera has confirmed it.
             const wanted = !value;
             camState._pendingLensMask = wanted;
+            savePendingLensMask(deviceId, wanted);
             try {
               await camState.client.setStatus("eyes", wanted);
               camState._pendingLensMask = null;
+              savePendingLensMask(deviceId, null);
               applyPrivacy(deviceId, camState, api, !!value);
             } catch (e) {
               log(

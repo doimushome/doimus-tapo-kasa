@@ -349,6 +349,77 @@ test("a masked camera is re-checked rarely, and picks up an unmask", async (t) =
   assert.equal(camState._needsBaseline, true, "and resumes with a baseline");
 });
 
+test("a pending unmask wakes a masked battery camera now instead of waiting for the rare re-check", async (t) => {
+  const probe = fakeNet(true);
+  t.after(probe.restore);
+  const api = fakeApi();
+  const camState = makeCamState({
+    privacyOn: true,
+    _lastMaskedCheck: Date.now(),
+    _pendingLensMask: true,
+  });
+  t.after(() => unrefPulse(camState));
+  camState.client.setCalls = 0;
+  camState.client.status = { eyes: false };
+  camState.client.getStatus = async function () {
+    this.statusCalls += 1;
+    return { ...this.status };
+  };
+  camState.client.setStatus = async function (service, value) {
+    assert.equal(service, "eyes");
+    this.setCalls += 1;
+    this.status = { ...this.status, eyes: value };
+  };
+
+  await wakeCycle({ did: DID, camState, api, cfg: {} });
+  await flush();
+
+  assert.equal(probe.calls.length, 1, "the outstanding unmask wakes the camera now");
+  assert.equal(camState.client.setCalls, 1, "the lens-mask change is delivered in that wake");
+  assert.equal(camState.privacyOn, false, "the plugin adopts the confirmed unmask");
+  assert.ok(
+    api.published.some((p) => p.privacy_mode === false),
+    "the confirmed state reaches the hub",
+  );
+  assert.equal(
+    api.published.filter((p) => p.motion === true).length,
+    0,
+    "delivering the unmask is a baseline, not a motion",
+  );
+});
+
+test("a lens-mask change a sleeping camera could not take is persisted and cleared once taken", async () => {
+  const api = fakeApi();
+  const camState = makeCamState({ privacyOn: true, _pendingLensMask: true });
+  let attempts = 0;
+  camState.client.setStatus = async (service, value) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("camera is asleep");
+    assert.equal(service, "eyes");
+    assert.equal(value, true);
+  };
+
+  const first = await plugin.__test.pushPendingLensMask(camState, DID, api);
+  assert.equal(first, false, "the sleeping camera did not take the change");
+  let saved = JSON.parse(
+    fs.readFileSync(path.join(dataDir, "doimus-tapo-kasa-privacy.json"), "utf8"),
+  );
+  assert.equal(saved[DID].pendingEyes, true, "the intent survives a restart");
+
+  const second = await plugin.__test.pushPendingLensMask(camState, DID, api);
+  assert.equal(second, true, "the awake camera took the change");
+  saved = JSON.parse(
+    fs.readFileSync(path.join(dataDir, "doimus-tapo-kasa-privacy.json"), "utf8"),
+  );
+  assert.equal(saved[DID].pendingEyes, undefined, "the delivered intent is cleared");
+  assert.equal(saved[DID].privacyOn, false, "the confirmed unmask is recorded");
+  assert.equal(camState.privacyOn, false);
+  assert.ok(
+    api.published.some((p) => p.privacy_mode === false),
+    "the confirmed state reaches the hub",
+  );
+});
+
 test("a camera with no address keeps its loop alive", async (t) => {
   const probe = fakeNet(true);
   t.after(probe.restore);
