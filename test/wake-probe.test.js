@@ -420,6 +420,26 @@ test("a lens-mask change a sleeping camera could not take is persisted and clear
   );
 });
 
+test("concurrent delivery requests share one camera attempt", async () => {
+  const api = fakeApi();
+  const camState = makeCamState({ privacyOn: true, _pendingLensMask: true });
+  let attempts = 0;
+  let release;
+  camState.client.setStatus = () => {
+    attempts += 1;
+    return new Promise((resolve) => {
+      release = resolve;
+    });
+  };
+
+  const first = plugin.__test.pushPendingLensMask(camState, DID, api);
+  const second = plugin.__test.pushPendingLensMask(camState, DID, api);
+  assert.equal(attempts, 1, "the command and the wake cycle share one attempt");
+  release();
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  assert.equal(camState._pendingLensMask, null, "the confirmed intent is cleared");
+});
+
 test("a camera with no address keeps its loop alive", async (t) => {
   const probe = fakeNet(true);
   t.after(probe.restore);

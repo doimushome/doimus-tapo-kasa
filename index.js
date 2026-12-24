@@ -1186,6 +1186,10 @@ const DEFAULT_BATTERY_SAVER_PERCENT = 20;
 // camera for ~16s, so even a rare re-check adds up across masked cameras; an
 // app command or live view refreshes the mask state immediately.
 const MASKED_RECHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+// How long a wake cycle waits for an outstanding lens-mask delivery before
+// moving on. The camera confirms or fails on its own; a stalled handshake must
+// not freeze the wake loop, and the intent stays queued for the next cycle.
+const PENDING_DELIVERY_WAIT_MS = 20 * 1000;
 
 // How long a motion pulse lasts before the plugin clears it again.
 const WAKE_MOTION_PULSE_MS = 60 * 1000;
@@ -1343,36 +1347,71 @@ function applyPrivacy(did, camState, api, privacyOn) {
   }
 }
 
-// Push a lens-mask change the camera did not accept yet — a camera that is
-// asleep cannot take it, and the user's intent must not be lost with it.
-// The camera stays the authority on its own lens state: the plugin only claims
-// the new state once the camera has confirmed it.
+// Deliver a lens-mask change the camera did not accept yet — a camera that is
+// asleep cannot take it, and the user's intent must not be lost with it. The
+// camera stays the authority on its own lens state: the plugin only claims the
+// new state once the camera has confirmed it. The intent stays recorded until
+// then, so a restart or a stalled handshake cannot drop it.
 //
-// Resolves true only when the camera accepted the change, so a wake cycle can
-// deliver the intent before it reads the camera's status.
+// One attempt is shared by concurrent callers (a command and a wake cycle both
+// asking); it resolves true only when the camera accepted the change.
 async function pushPendingLensMask(camState, did, api) {
+  const wanted = camState._pendingLensMask;
+  if (wanted === null || wanted === undefined) {
+    return false;
+  }
+  if (camState._lensMaskAttempt) {
+    return camState._lensMaskAttempt;
+  }
+  const attempt = (async () => {
+    try {
+      await camState.client.setStatus("eyes", wanted);
+      log("info", `${camState.config.name}: the pending lens mask change was applied`);
+      // The camera confirmed this value: the intent is fulfilled (a newer one
+      // that arrived meanwhile stays queued), and the plugin adopts the state
+      // the camera reported — privacy record, probe cadence and motion
+      // baseline all follow it.
+      if (camState._pendingLensMask === wanted) {
+        camState._pendingLensMask = null;
+        savePendingLensMask(did, null);
+      }
+      if (api && did) applyPrivacy(did, camState, api, !wanted);
+      return true;
+    } catch (e) {
+      camState._lensMaskError = e.message;
+      // Still unconfirmed: the intent remains recorded for the next attempt.
+      if (camState._pendingLensMask === wanted) savePendingLensMask(did, wanted);
+      log(
+        "debug",
+        `Pending lens mask change still not applied for ${camState.config.name}: ${e.message}`,
+      );
+      return false;
+    } finally {
+      camState._lensMaskAttempt = null;
+    }
+  })();
+  camState._lensMaskAttempt = attempt;
+  return attempt;
+}
+
+// Deliver an outstanding lens-mask change without letting a stalled camera
+// handshake freeze a wake cycle. The intent survives a timeout and is retried
+// on the next check.
+async function deliverPendingLensMask(camState, did, api) {
   if (camState._pendingLensMask === null || camState._pendingLensMask === undefined) {
     return false;
   }
-  const wanted = camState._pendingLensMask;
-  camState._pendingLensMask = null;
-  savePendingLensMask(did, null);
+  let timer = null;
   try {
-    await camState.client.setStatus("eyes", wanted);
-    log("info", `${camState.config.name}: the pending lens mask change was applied`);
-    // The camera just confirmed the change, so the plugin adopts it: the
-    // privacy record, the probe cadence and the motion baseline all follow
-    // the confirmed value instead of the stale assumption that was kept.
-    if (api && did) applyPrivacy(did, camState, api, !wanted);
-    return true;
-  } catch (e) {
-    camState._pendingLensMask = wanted;
-    savePendingLensMask(did, wanted);
-    log(
-      "debug",
-      `Pending lens mask change still not applied for ${camState.config.name}: ${e.message}`,
-    );
-    return false;
+    return await Promise.race([
+      pushPendingLensMask(camState, did, api),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), PENDING_DELIVERY_WAIT_MS);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1560,7 +1599,7 @@ async function wakeCycle({ did, camState, api, cfg }) {
   // A live view keeps the camera awake already; do not add a check on top.
   // The normal cadence resumes once playback stops.
   if (liveViewProcesses.has(did)) {
-    await pushPendingLensMask(camState, did, api);
+    await deliverPendingLensMask(camState, did, api);
     resetWakeBackoff(camState);
     return batterySaverActive(camState, cfg) ? sleepInterval : fastInterval;
   }
@@ -1590,7 +1629,7 @@ async function wakeCycle({ did, camState, api, cfg }) {
     // request so the camera is not kept awake for several round trips. Delivery
     // is awaited first so the snapshot reads the lens state the camera just
     // confirmed instead of the one it had while asleep.
-    await pushPendingLensMask(camState, did, api);
+    await deliverPendingLensMask(camState, did, api);
     const window = detectionWindow(camState);
     try {
       const snapshot = await readCameraSnapshot(camState, {
@@ -2375,16 +2414,13 @@ module.exports = {
             // "masked" once the camera has confirmed it.
             const wanted = !value;
             camState._pendingLensMask = wanted;
+            camState._lensMaskError = "";
             savePendingLensMask(deviceId, wanted);
-            try {
-              await camState.client.setStatus("eyes", wanted);
-              camState._pendingLensMask = null;
-              savePendingLensMask(deviceId, null);
-              applyPrivacy(deviceId, camState, api, !!value);
-            } catch (e) {
+            const delivered = await pushPendingLensMask(camState, deviceId, api);
+            if (!delivered) {
               log(
                 "warn",
-                `Camera ${camState.config.name} did not take the lens mask change (${e.message}); it will be applied when it answers`,
+                `Camera ${camState.config.name} did not take the lens mask change (${camState._lensMaskError || "camera did not answer"}); it will be applied when it answers`,
               );
               // The camera was asleep; check again soon so the pending change
               // is applied without waiting out a long sleep backoff.
