@@ -1820,7 +1820,7 @@ async function discoverCamerasFromCloud(cfg) {
   const skipIps = knownCameraIps(cfg);
   const tdpDevices = await discoverDevices(
     (level, msg) => log(level, msg),
-    cfg.cloud?.discoveryTimeout || 4000,
+    cfg.cloud?.discoveryTimeout || 10000,
     subnet,
     skipIps,
   );
@@ -2306,7 +2306,7 @@ async function discoverHubs(cfg) {
   const subnet = cfg.cloud?.subnet || detectSubnet() || null;
   const found = await discoverDevices(
     (level, msg) => log(level, msg),
-    cfg.cloud?.discoveryTimeout || 4000,
+    cfg.cloud?.discoveryTimeout || 10000,
     subnet,
     knownCameraIps(cfg),
   );
