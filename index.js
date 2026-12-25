@@ -866,6 +866,17 @@ async function startRtspLiveView(did, camConfig, api) {
   }
 }
 
+// One P2P stream client for a camera config, shared by live view and warmup.
+function makeStreamClient(camConfig) {
+  return new TapoStreamClient((level, msg) => log(level, msg), {
+    ip: camConfig.ipAddress,
+    cloudPassword: camConfig.password,
+    username: camConfig.username || "admin",
+    deviceId: camConfig.deviceId || null,
+    quality: camConfig.streamQuality || "HD",
+  });
+}
+
 // Proprietary TCP/8800 media protocol: digest-auth the camera, pull MPEG-TS,
 // feed ffmpeg stdin, relay MJPEG frames to the app.
 async function startP2pLiveView(did, camState, api) {
@@ -876,16 +887,7 @@ async function startP2pLiveView(did, camState, api) {
     `Starting live view for ${camConfig.name} via P2P (${camConfig.ipAddress}:8800)`,
   );
 
-  const client = new TapoStreamClient(
-    (level, msg) => log(level, msg),
-    {
-      ip: camConfig.ipAddress,
-      cloudPassword: camConfig.password,
-      username: camConfig.username || "admin",
-      deviceId: camConfig.deviceId || null,
-      quality: camConfig.streamQuality || "HD",
-    },
-  );
+  const client = makeStreamClient(camConfig);
 
   // Set while stopLiveView tears the whole handle down, so the onDown
   // callback below knows a client.close() already happened and skips its own.
@@ -1072,10 +1074,6 @@ function stopLiveView(did) {
 
 const CAMERA_STATE_REFRESH_CACHE_MS = 3 * 60 * 1000;
 
-function stateRefreshIsFresh(camState) {
-  return Date.now() - (camState._lastStateRefresh || 0) < CAMERA_STATE_REFRESH_CACHE_MS;
-}
-
 // Apply a status + battery read to the device: the camera just answered, so it
 // is the authority on its own lens state and toggles. Shared by the on-demand
 // refresh and the battery camera's wake check.
@@ -1108,7 +1106,7 @@ function applyCameraSnapshot(did, camState, api, status, batteryInfo) {
 // not an error. Mains cameras keep their poll loop, so this is only used for
 // battery ones. Only values actually read are surfaced — never a placeholder.
 async function refreshCameraState(did, camState, api, { force = false } = {}) {
-  if (!force && stateRefreshIsFresh(camState)) return;
+  if (!force && Date.now() - (camState._lastStateRefresh || 0) < CAMERA_STATE_REFRESH_CACHE_MS) return;
   const camConfig = camState.config;
   camState._lastStateRefresh = Date.now();
   try {
@@ -2475,16 +2473,7 @@ module.exports = {
                 camState._lastWarmup = Date.now();
                 const warmConfig = camState.config;
                 (async () => {
-                  const warm = new TapoStreamClient(
-                    (level, msg) => log(level, msg),
-                    {
-                      ip: warmConfig.ipAddress,
-                      cloudPassword: warmConfig.password,
-                      username: warmConfig.username || "admin",
-                      deviceId: warmConfig.deviceId || null,
-                      quality: warmConfig.streamQuality || "HD",
-                    },
-                  );
+                  const warm = makeStreamClient(warmConfig);
                   // Swallowed: a warmup must never surface — the later play
                   // attempt reports its own errors.
                   warm.on("error", () => {});
@@ -2670,13 +2659,11 @@ module.exports = {
     refreshCameraState,
     cameraUpdates,
     captureAndStoreSnapshot,
-    probeReachable,
     ffmpegBinary,
     resolvePrivacyFromStatus,
     batteryWakeIntervalMs,
     batterySleepIntervalMs,
     batterySaverActive,
-    detectionKey,
     applyPrivacy,
     pushPendingLensMask,
     setLog: (fn) => {
