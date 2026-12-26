@@ -607,63 +607,6 @@ class TapoCameraClient {
     return operation.result;
   }
 
-  // The camera's own recorded detections in [startTime, endTime] (Unix seconds).
-  // A battery camera can be woken by any packet delivered to its sleeping WiFi
-  // radio (including our own reachability probe), so a reachability edge alone
-  // is not evidence of motion — the camera's detection list is.
-  async searchDetectionList(startTime, endTime) {
-    const responseData = await this.apiRequest({
-      method: "multipleRequest",
-      params: {
-        requests: [
-          {
-            method: "searchDetectionList",
-            params: {
-              playback: {
-                search_detection_list: {
-                  start_index: 0,
-                  channel: 0,
-                  start_time: startTime,
-                  end_time: endTime,
-                  end_index: 999,
-                },
-              },
-            },
-          },
-        ],
-      },
-    });
-    const op = responseData.result?.responses?.[0];
-    if (op?.error_code !== 0) {
-      throw new Error(
-        `searchDetectionList failed (${op?.error_code ?? responseData.error_code})`,
-      );
-    }
-    const list = op?.result?.playback?.search_detection_list;
-    return Array.isArray(list) ? list : [];
-  }
-
-  // The camera's own Unix timestamp (seconds), for turning a host-time event
-  // window into the camera's clock. Returns null when the camera does not
-  // report it.
-  async getClockSeconds() {
-    const responseData = await this.apiRequest({
-      method: "multipleRequest",
-      params: {
-        requests: [
-          {
-            method: "getClockStatus",
-            params: { system: { name: "clock_status" } },
-          },
-        ],
-      },
-    });
-    const seconds =
-      responseData.result?.responses?.[0]?.result?.system?.clock_status
-        ?.seconds_from_1970;
-    return Number.isFinite(seconds) ? seconds : null;
-  }
-
   async getBasicInfo() {
     const responseData = await this.apiRequest({
       method: "multipleRequest",

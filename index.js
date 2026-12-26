@@ -1500,40 +1500,18 @@ function nudgeBatteryProbe(did, delayMs = 1000) {
 }
 
 // Read status, battery, clock and (optionally) the detection list from an
-// awake camera. The real client does it in one multipleRequest so the camera
-// spends as little time awake as possible; the per-method fallback keeps
-// stripped-down test clients working.
+// awake camera in one multipleRequest, so the camera spends as little time
+// awake as possible.
 async function readCameraSnapshot(camState, { detectionWindow: window } = {}) {
-  if (typeof camState.client.getWakeSnapshot === "function") {
-    const snapshot = await camState.client.getWakeSnapshot(
-      window ? { startTime: window.startSec, endTime: window.endSec } : {},
-    );
-    return {
-      status: snapshot?.status || {},
-      battery: snapshot?.battery ?? null,
-      clockSeconds: snapshot?.clockSeconds ?? null,
-      detections: window ? (snapshot?.detections ?? null) : null,
-    };
-  }
-  const status = await camState.client.getStatus();
-  const battery =
-    camState.isBatteryPowered && !camState.config.disableBatteryReporting
-      ? await camState.client.getBatteryInfo().catch(() => null)
-      : null;
-  let clockSeconds = null;
-  let detections = null;
-  if (window) {
-    try {
-      clockSeconds = await camState.client.getClockSeconds();
-      detections = await camState.client.searchDetectionList(
-        window.startSec,
-        window.endSec,
-      );
-    } catch (_) {
-      detections = null;
-    }
-  }
-  return { status, battery, clockSeconds, detections };
+  const snapshot = await camState.client.getWakeSnapshot(
+    window ? { startTime: window.startSec, endTime: window.endSec } : {},
+  );
+  return {
+    status: snapshot?.status || {},
+    battery: snapshot?.battery ?? null,
+    clockSeconds: snapshot?.clockSeconds ?? null,
+    detections: window ? (snapshot?.detections ?? null) : null,
+  };
 }
 
 // One wake-detection cycle for a battery camera.

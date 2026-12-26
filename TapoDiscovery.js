@@ -257,6 +257,12 @@ function ipInSubnet(ip, cidr) {
   return blockList.check(hostOctets.join("."), "ipv4");
 }
 
+// RFC 1918 private ranges only — a public address is never the LAN.
+const PRIVATE_BLOCKS = new net.BlockList();
+PRIVATE_BLOCKS.addSubnet("10.0.0.0", 8, "ipv4");
+PRIVATE_BLOCKS.addSubnet("172.16.0.0", 12, "ipv4");
+PRIVATE_BLOCKS.addSubnet("192.168.0.0", 16, "ipv4");
+
 // Best-effort LAN subnet detection from the local interfaces. Useful on
 // hosts where the backend shares the LAN namespace (host networking on a Pi):
 // the host's own address sits on the LAN subnet, so no config is needed.
@@ -273,10 +279,15 @@ function detectSubnet() {
       for (const address of addresses || []) {
         if (address.family !== "IPv4" && address.family !== 4) continue;
         if (address.internal) continue;
-        if (!isPrivateIPv4(address.address)) continue;
-        const prefix = maskToPrefix(address.netmask);
+        if (!address.cidr) continue;
+        if (!PRIVATE_BLOCKS.check(address.address, "ipv4")) continue;
+        const [addr, prefixStr] = address.cidr.split("/");
+        const prefix = Number(prefixStr);
         if (prefix < 8 || prefix > 30) continue;
-        cachedSubnet = `${networkAddress(address.address, address.netmask)}/${prefix}`;
+        const value =
+          addr.split(".").reduce((acc, octet) => (acc << 8) | Number(octet), 0) &
+          (~0 << (32 - prefix));
+        cachedSubnet = `${(value >>> 24) & 0xff}.${(value >>> 16) & 0xff}.${(value >>> 8) & 0xff}.${value & 0xff}/${prefix}`;
         return cachedSubnet;
       }
     }
@@ -284,48 +295,6 @@ function detectSubnet() {
     // No interface information available.
   }
   return cachedSubnet;
-}
-
-// RFC 1918 private ranges only — a public address is never the LAN.
-function isPrivateIPv4(address) {
-  const octets = String(address).split(".").map(Number);
-  if (octets.length !== 4 || octets.some((o) => Number.isNaN(o) || o > 255)) {
-    return false;
-  }
-  const in10 = octets[0] === 10;
-  const in172 = octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31;
-  const in192 = octets[0] === 192 && octets[1] === 168;
-  return in10 || in172 || in192;
-}
-
-// Number of leading one bits in a dotted-quad netmask.
-function maskToPrefix(mask) {
-  if (!mask) return 0;
-  return String(mask)
-    .split(".")
-    .reduce((bits, part) => {
-      let octet = Number(part) >>> 0;
-      let count = 0;
-      while (octet) {
-        count += octet & 1;
-        octet >>>= 1;
-      }
-      return bits + count;
-    }, 0);
-}
-
-// The network address of `address` under `mask` (e.g. "192.168.1.42" with a
-// /24 mask → "192.168.1.0").
-function networkAddress(address, mask) {
-  const toInt = (ip) =>
-    ip.split(".").reduce((acc, octet) => (acc << 8) + Number(octet), 0) >>> 0;
-  const value = (toInt(address) & toInt(mask)) >>> 0;
-  return [
-    (value >>> 24) & 0xff,
-    (value >>> 16) & 0xff,
-    (value >>> 8) & 0xff,
-    value & 0xff,
-  ].join(".");
 }
 
 module.exports = { discoverDevices, detectSubnet, ipInSubnet };
