@@ -655,6 +655,49 @@ test("ffmpeg resolves without a system binary (npm installer fallback)", () => {
   }
 });
 
+test("a confirmed unmask nudges the wake probe instead of waiting out the masked interval", async () => {
+  const api = {
+    commandHandler: null,
+    onAction() {
+      return () => {};
+    },
+    onCommand(handler) {
+      api.commandHandler = handler;
+      return () => {};
+    },
+    registerDevice() {},
+    updateDeviceState() {},
+    log() {},
+  };
+  plugin.start({ cameras: [], cloud: { discoveryInterval: 0 } }, api);
+  assert.ok(api.commandHandler, "start() installs a command handler");
+  await new Promise((resolve) => setTimeout(resolve, 500));
+
+  const did = "camera-unmask";
+  let nudged = 0;
+  const camState = makeCamState({
+    privacyOn: true,
+    _pendingLensMask: true,
+    _wakeCheck: () => {
+      nudged += 1;
+    },
+  });
+  camState.client.setStatus = async (service, value) => {
+    assert.equal(service, "eyes");
+    assert.equal(value, true, "unmask means the lens opens");
+  };
+  plugin.__test.setCamera(did, camState);
+  try {
+    await api.commandHandler(did, "privacy_mode", false);
+    assert.equal(camState.privacyOn, false, "the confirmed unmask is adopted");
+    await new Promise((resolve) => setTimeout(resolve, 1300));
+    assert.equal(nudged, 1, "the wake probe is nudged after a confirmed unmask");
+  } finally {
+    plugin.__test.setCamera(did, undefined);
+    plugin.stop();
+  }
+});
+
 test.after(() => {
   fs.rmSync(dataDir, { recursive: true, force: true });
 });

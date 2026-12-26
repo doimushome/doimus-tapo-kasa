@@ -2420,10 +2420,13 @@ module.exports = {
                 "warn",
                 `Camera ${camState.config.name} did not take the lens mask change (${camState._lensMaskError || "camera did not answer"}); it will be applied when it answers`,
               );
-              // The camera was asleep; check again soon so the pending change
-              // is applied without waiting out a long sleep backoff.
-              if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
             }
+            // Check again soon either way. A camera that was asleep still has
+            // the pending change to take, and a confirmed change has to move
+            // the probe cadence: masking parks the loop on the rare re-check
+            // interval, so the unmask that follows must restart it instead of
+            // waiting out that parked delay.
+            if (camState.isBatteryPowered) nudgeBatteryProbe(deviceId);
           } else if (key === "alarm") {
             await camState.client.setStatus("alarm", value);
             api.updateDeviceState(deviceId, { alarm: value });
